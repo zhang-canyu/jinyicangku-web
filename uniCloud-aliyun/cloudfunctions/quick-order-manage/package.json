@@ -1,0 +1,11 @@
+{
+  "name": "quick-order-manage",
+  "version": "1.0.0",
+  "description": "快速开单管理（提交记录/列表查询，云对象）",
+  "main": "index.obj.js",
+  "dependencies": {
+    "auth-common": "file:../common/auth-common",
+    "uni-id-common": "file:../common/uni-id-common",
+    "datetime-common": "file:../common/datetime-common"
+  }
+}

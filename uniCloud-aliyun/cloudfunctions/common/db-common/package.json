@@ -1,0 +1,1 @@
+{"name":"db-common","version":"1.0.0","description":"分页拉取集合全量记录统一实现（fetchAll），消除四处拷贝的口径漂移","main":"index.js"}

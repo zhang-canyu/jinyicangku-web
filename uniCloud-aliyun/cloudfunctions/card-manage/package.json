@@ -1,0 +1,12 @@
+{
+  "name": "card-manage",
+  "version": "1.0.0",
+  "description": "色卡仓库管理（台账/出入库/流水，云对象）",
+  "main": "index.obj.js",
+  "dependencies": {
+    "auth-common": "file:../common/auth-common",
+    "db-common": "file:../common/db-common",
+    "uni-config-center": "file:../common/uni-config-center",
+    "uni-id-common": "file:../common/uni-id-common"
+  }
+}

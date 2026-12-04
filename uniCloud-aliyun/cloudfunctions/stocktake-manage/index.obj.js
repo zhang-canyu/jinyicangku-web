@@ -48,6 +48,8 @@ function colStocktake() {
 
 /* ── 统一返回结构 / 鉴权：抽到 common/auth-common 公共模块 ── */
 const { ok, fail, checkStaff } = require('auth-common')
+const { genSerialNo } = require('datetime-common')
+const { fetchAll } = require('db-common')
 
 
 /* 解析库位编码：A-1-1 → { area:'A', row:1, col:1 }
@@ -63,27 +65,7 @@ function parseCode(code) {
 	return { area: '', row: 0, col: 0 }
 }
 
-/* 分页拉取集合下全部匹配记录：云函数单次 get 默认只返回 100 条，库位/在库卷等
- * 数据量可超百，不分页会静默截断、总览格子与计数失真。固定每页 200 循环拼全；
- * orders 形如 [['sort','asc'],['_id','asc']]，跨页排序稳定防漏重 */
-async function fetchAll(col, where, fields = [], orders = []) {
-	const out = []
-	const pageSize = 200
-	for (let offset = 0; ; offset += pageSize) {
-		let q = col.where(where)
-		orders.forEach(([key, dir]) => {
-			q = q.orderBy(key, dir)
-		})
-		q = q.skip(offset).limit(pageSize)
-		if (fields.length) {
-			q = q.field(fields.reduce((o, k) => ((o[k] = true), o), {}))
-		}
-		const res = await q.get()
-		out.push(...res.data)
-		if (res.data.length < pageSize) break
-	}
-	return out
-}
+/* 分页拉全走 db-common 统一实现（fetchAll） */
 
 /* 预取一组在库细码涉及的品名/颜色名称字典，供分组/签名计算复用（避免内部 N+1 查询） */
 async function loadDicts(rolls) {
@@ -187,14 +169,8 @@ async function prepareSync(code, fabrics, ts, needCreate = true) {
 	if (!needCreate) return { fabricMap: {}, colorMap: {}, nextSort: 0, nextColorCode: 0, batchNo: '', ts }
 	const db = uniCloud.database()
 	const cmd = db.command
-	// 批号：PD + 年月日(东八区) + 3 位序号，与入库/出库单号结构一致
-	const now = new Date(Date.now() + 8 * 3600 * 1000) // 云函数默认 UTC+0，转东八区生成日期，避免凌晨错位
-	const p = (x) => String(x).padStart(2, '0')
-	const prefix = `PD${String(now.getUTCFullYear()).slice(-2)}${p(now.getUTCMonth() + 1)}${p(now.getUTCDate())}`
-	const batchRes = await colRoll().where({ batch_no: new RegExp(`^${prefix}`) }).orderBy('batch_no', 'desc').limit(1).get()
-	const lastBatch = (batchRes.data[0] && batchRes.data[0].batch_no) || ''
-	const seq = lastBatch ? parseInt(lastBatch.slice(-2), 10) + 1 : 1
-	const batchNo = `${prefix}${String(seq).padStart(2, '0')}`
+	// 批号：PD + 年月日(东八区) + 序号，与入库/出库单号结构一致（genSerialNo 统一实现）
+	const batchNo = await genSerialNo(colRoll(), 'batch_no', 'PD', 2)
 
 	// 批量预取本库位涉及的品名/颜色字典（一次 in 查询替代循环内 N+1 逐条查询）
 	const names = [...new Set((fabrics || []).map((f) => String((f.name || '').trim())).filter(Boolean))]
@@ -513,6 +489,16 @@ module.exports = {
 	async save(params) {
 		const denied = await checkStaff(this)
 		if (denied) return denied
+		/* URL 化（Web 后台）传参均为字符串：fabrics 数组经 JSON 序列化，此处还原 */
+		if (typeof params === 'string') {
+			try {
+				params = JSON.parse(params)
+			} catch (e) {}
+		} else if (params && typeof params.fabrics === 'string') {
+			try {
+				params = { ...params, fabrics: JSON.parse(params.fabrics) }
+			} catch (e) {}
+		}
 		const { code, status, fabrics, expectSign } = params || {}
 		if (!code) return fail('缺少库位编码')
 		const now = Date.now()

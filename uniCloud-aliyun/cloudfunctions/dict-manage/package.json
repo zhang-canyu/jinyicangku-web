@@ -7,6 +7,7 @@
     "auth-common": "file:../common/auth-common",
     "uni-config-center": "file:../common/uni-config-center",
     "uni-id-common": "file:../common/uni-id-common",
-    "xpyun-print": "file:../common/xpyun-print"
+    "xpyun-print": "file:../common/xpyun-print",
+    "db-common": "file:../common/db-common"
   }
 }

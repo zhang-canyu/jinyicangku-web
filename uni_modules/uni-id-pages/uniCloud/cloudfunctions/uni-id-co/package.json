@@ -13,14 +13,19 @@
         "uni-cloud-s2s": "file:../../../../uni-cloud-s2s/uniCloud/cloudfunctions/common/uni-cloud-s2s"
     },
     "extensions": {
-        "uni-cloud-redis": [],
-        "uni-cloud-sms": [],
-        "uni-cloud-verify": []
+        "uni-cloud-redis": {},
+        "uni-cloud-sms": {},
+        "uni-cloud-verify": {}
     },
     "cloudfunction-config": {
         "keepRunningAfterReturn": false,
         "frequencyLimitEnable": false,
-        "blackListEnable": false
+        "blackListEnable": false,
+        "memorySize": 512,
+        "timeout": 5,
+        "triggers": [],
+        "path": "/co/uni-id-co",
+        "runtime": "Nodejs16"
     },
     "origin-plugin-dev-name": "uni-id-pages",
     "origin-plugin-version": "1.1.27",

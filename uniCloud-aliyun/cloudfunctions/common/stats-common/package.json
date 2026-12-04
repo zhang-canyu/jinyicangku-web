@@ -1,0 +1,1 @@
+{"name":"stats-common","version":"1.0.0","description":"首页统计公共实现：入库今日到货/退货与待入库、出库今日出货/返厂与待确认/待配货/待发货（口径与各列表页一致）","main":"index.js"}

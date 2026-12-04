@@ -22,7 +22,8 @@
  *     正文所有行一律从第 1 格起排（明细首行与细码段同一起始列，都不加缩进）——
  *       放大后空格宽度各家机型与普通字号并不一致，靠空格缩进必然对不齐，故正文一律顶格左对齐；
  *       仅票尾「合计」「落款」两行整行居中（居中不靠空格补位，不受各机型空格宽度差异影响）；
- *     明细首行「[序号] 品名·颜色（左对齐）+ 库位（右对齐）」普通字号，48 宽内必定同一行、不折行；
+ *     明细首行「品名·颜色 + 库位（贴右）」2 倍字号、库位仅字段内容、无序号；
+ *     行宽 WB=24 装不下时退为「品名行 + 库位行」两行，无库位则只输出品名行；
  *     每款顺序：明细首行 → 细码段（<L><B><RH n="5">：左对齐、放大一倍、不加粗）→ 本款条数/米数（普通字号、贴右）；
  *     票头只有一条粗线；票尾「合计（放大一倍、居中）」+（withPrice=true 时）「单价·金额（左右两列）」由粗线收口，
  *     最后一行是落款「锦一仓库 出库单」（普通字号、整行居中、不放大）；
@@ -207,8 +208,6 @@ function buildTicketContent(order, opts = {}) {
 		const cnt = hasRolls ? (it.rolls || []).length : Number(it.demandCount) || 0
 		return `${cnt} 条 / ${fmtM(hasRolls ? it.total_meters : it.demandMeters)} 米`
 	}
-	const locOf = (it) => safe(`库位 ${locText(it)}`)
-
 	// 汇总（与打印预览口径一致：非打样取配货实际；打样取下单需求）
 	const totalCount = isSample ? items.reduce((s, it) => s + (Number(it.demandCount) || 0), 0) : Number(order.count) || items.reduce((s, it) => s + (Number(it.count) || (it.rolls || []).length || 0), 0)
 	const totalMeters = isSample ? items.reduce((s, it) => s + (Number(it.demandMeters) || 0), 0) : Number(order.total_meters) || items.reduce((s, it) => s + (Number(it.total_meters) || 0), 0)
@@ -239,10 +238,22 @@ function buildTicketContent(order, opts = {}) {
 	push(rule(W))
 	if (!items.length) push('（无明细）')
 	items.forEach((it, idx) => {
-		const no = String(idx + 1).padStart(2, '0')
-		/* 首行：序号 + 品名·颜色 顶格居左，库位贴右边界 —— 统一普通字号（不加任何放大标签），
-		 * 行宽 48 足够容纳，故两者必定同一行、且不会被打印机自行折行。 */
-		push(pairLR(`[${no}] ${safe(it.name || '')}·${safe(it.color || '')}`, locOf(it), W))
+		/* 品名·颜色 + 库位：同一行（2 倍字号，行宽 WB=24 半角单位），库位贴右边界。
+		 * 库位仅字段内容（去掉「库位」前缀，2 倍字号下标签喧宾夺主）；
+		 * 无库位（locText 返回 '—'）则只输出品名行。
+		 * ⚠ 序号已去掉——2 倍字号下序号占 8 个半角单位，挤出后长品名同行的容纳率明显提升。
+		 * ⚠ 贴右靠手工空格补位——行内所有空格同为 2 倍宽、自洽；但整行宽超过 WB 装不下时
+		 *   退回「品名行 + 库位行」两行（沿用整票「超宽退档、绝不靠打印机折行」策略）。 */
+		const nameLine = `${safe(it.name || '')}·${safe(it.color || '')}`
+		const locVal = locText(it)
+		const locStr = locVal && locVal !== '—' ? safe(locVal) : ''
+		if (locStr && cw(nameLine) + cw(locStr) + 1 <= WB) {
+			const pad = WB - cw(nameLine) - cw(locStr)
+			emitBig(`${nameLine}${' '.repeat(pad)}${locStr}`)
+		} else {
+			emitBig(nameLine)
+			if (locStr) emitBig(locStr)
+		}
 
 		if (isSample) {
 			// 打样单：取样长度是明细列表，顶格左对齐；需求条数/米数右对齐收尾

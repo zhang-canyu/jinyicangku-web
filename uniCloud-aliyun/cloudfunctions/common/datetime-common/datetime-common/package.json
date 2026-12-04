@@ -1,0 +1,1 @@
+{"name":"datetime-common","version":"1.0.0","description":"东八区日期时间与业务单号生成统一实现（east8Date/east8Time/east8Now/genSerialNo），消除八处拷贝","main":"index.js"}

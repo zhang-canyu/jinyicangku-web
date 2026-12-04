@@ -35,6 +35,78 @@ function itemCol() {
 
 /* ── 统一返回结构 / 鉴权：抽到 common/auth-common 公共模块 ── */
 const { ok, getActor } = require('auth-common')
+const { east8Date, east8DayStart } = require('datetime-common')
+
+/* ════════════════════════════════════════════════════════════════
+ * 近 N 天销量排行辅助（产品销售 Top / 客户销量 Top 共用）
+ * 口径与 dailyFlow / salesTrend 完全一致：
+ *   区间内出库终态单（打样=已完成 / 大货·返厂=已发货），排除返厂，
+ *   按 update_date 东八区归期；米数取 item.total_meters || sum(rolls)，
+ *   条数打样不计（剪样段数无业务含义）
+ * ════════════════════════════════════════════════════════════════ */
+async function fetchTerminalOrders(days) {
+	const cmd = uniCloud.database().command
+	const startTs = east8DayStart() - (days - 1) * 24 * 3600 * 1000
+	const endTs = startTs + days * 24 * 3600 * 1000 // 区间上限 = 明日 0 点（东八区无夏令时，24h 推算安全）
+	const orders = []
+	for (let offset = 0; ; offset += PAGE) {
+		const res = await outboundCol()
+			.where({
+				kind: cmd.neq('return'),
+				status: cmd.in(['已发货', '已完成']),
+				update_date: cmd.gte(startTs).and(cmd.lt(endTs)),
+			})
+			.field({ customer: true, source: true })
+			.skip(offset)
+			.limit(PAGE)
+			.get()
+		orders.push(...res.data)
+		if (res.data.length < PAGE) break
+	}
+	return orders
+}
+
+async function fetchWindowItems(orders) {
+	const cmd = uniCloud.database().command
+	const sampleOf = {}
+	orders.forEach((o) => {
+		if (o.source === 'sample') sampleOf[o._id] = true
+	})
+	const ids = orders.map((o) => o._id)
+	const items = []
+	for (let c0 = 0; c0 < ids.length; c0 += 400) {
+		const part = ids.slice(c0, c0 + 400)
+		for (let offset = 0; ; offset += PAGE) {
+			const res = await itemCol()
+				.where({ order_id: cmd.in(part) })
+				.field({ order_id: true, name: true, count: true, total_meters: true, rolls: true })
+				.skip(offset)
+				.limit(PAGE)
+				.get()
+			items.push(...res.data)
+			if (res.data.length < PAGE) break
+		}
+	}
+	return { items, sampleOf }
+}
+
+const metersOf = (it) => it.total_meters || (it.rolls || []).reduce((s, v) => s + (Number(v) || 0), 0)
+
+/* 分页拉取页大小：云函数单次 get 上限 500（旧值 100 让区间报表往返次数放大 5 倍） */
+const PAGE = 500
+
+/* 榜单内存缓存：云函数实例常驻期间复用聚合结果（60s TTL）。
+ * 榜单窗口固定近30天、秒级精度不敏感，60s 内重复进入直接命中——
+ * 免去每次「拉 1453+ 单 + 明细分页数十次 DB 往返」的开销 */
+const _topCache = {}
+const TOP_CACHE_TTL = 60 * 1000
+async function cachedTop(key, fn) {
+	const hit = _topCache[key]
+	if (hit && Date.now() - hit.ts < TOP_CACHE_TTL) return hit.data
+	const data = await fn()
+	_topCache[key] = { ts: Date.now(), data }
+	return data
+}
 
 module.exports = {
 	/* ── 接口：出库报表 dailyFlow({ date, startDate })
@@ -56,8 +128,7 @@ module.exports = {
 		} else if (startDate) {
 			win = { gte: dayStart(startDate) }
 		} else {
-			const now = new Date(Date.now() + 8 * 3600 * 1000)
-			const t0 = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()) - 8 * 3600 * 1000
+			const t0 = east8DayStart()
 			win = { gte: t0, lt: t0 + 24 * 3600 * 1000 }
 		}
 		const winCond = win.lt !== undefined ? cmd.gte(win.gte).and(cmd.lt(win.lt)) : cmd.gte(win.gte)
@@ -66,16 +137,16 @@ module.exports = {
 		 * 仅取聚合所需字段（_id / customer）；orderBy 保证 skip 翻页稳定 */
 		const fetchRows = async (where) => {
 			const out = []
-			for (let offset = 0; ; offset += 100) {
+			for (let offset = 0; ; offset += PAGE) {
 				const res = await outboundCol()
 					.where(where)
 					.field({ customer: true, no: true, batchNo: true, source: true })
 					.orderBy('update_date', 'desc')
 					.skip(offset)
-					.limit(100)
+					.limit(PAGE)
 					.get()
 				out.push(...res.data)
-				if (res.data.length < 100) break
+				if (res.data.length < PAGE) break
 			}
 			return out
 		}
@@ -104,21 +175,17 @@ module.exports = {
 		const todayIds = Object.keys(custOf)
 		for (let c0 = 0; c0 < todayIds.length; c0 += 400) {
 			const ids = todayIds.slice(c0, c0 + 400)
-			for (let offset = 0; ; offset += 100) {
+			for (let offset = 0; ; offset += PAGE) {
 				const res = await itemCol()
 					.where({ order_id: cmd.in(ids) })
 					.skip(offset)
-					.limit(100)
+					.limit(PAGE)
 					.get()
 				itemRows.push(...res.data)
-				if (res.data.length < 100) break
+				if (res.data.length < PAGE) break
 			}
 		}
-		/* 历史行缺 total_meters 时用 rolls 细码求和兜底 */
-		const metersOf = (it) => {
-			if (it.total_meters) return it.total_meters
-			return (it.rolls || []).reduce((s, v) => s + (Number(v) || 0), 0)
-		}
+		/* 历史行缺 total_meters 时用模块级 metersOf（rolls 细码求和）兜底 */
 		const cell = {}
 		itemRows.forEach((it) => {
 			const cust = custOf[it.order_id] || ''
@@ -164,17 +231,17 @@ module.exports = {
 			dateCond = { date: `${now.getUTCFullYear()}-${p(now.getUTCMonth() + 1)}-${p(now.getUTCDate())}` }
 		}
 
-		/* 分页拉全区间内已入库单（云函数单次 get 上限 100） */
+		/* 分页拉全区间内已入库单 */
 		const rows = []
-		for (let offset = 0; ; offset += 100) {
+		for (let offset = 0; ; offset += PAGE) {
 			const res = await inboundCol()
 				.where({ status: cmd.in(['已入库', '已完成']), ...dateCond })
 				.field({ name: true, color: true, count: true, total_meters: true, rolls: true, no: true, batchNo: true })
 				.skip(offset)
-				.limit(100)
+				.limit(PAGE)
 				.get()
 			rows.push(...res.data)
-			if (res.data.length < 100) break
+			if (res.data.length < PAGE) break
 		}
 
 		/* 品名 × 颜色 聚合；米数缺 total_meters 时用细码 rolls 求和兜底（历史数据） */
@@ -194,4 +261,215 @@ module.exports = {
 
 		return ok({ table })
 	},
-}
+
+	/* ── 接口：近 N 天销售曲线 salesTrend({ days })
+	 * 口径与 dailyFlow 一致并排除返厂（销售 ≠ 返厂）：
+	 *   打样单（source=sample 且 status=已完成）：计米数不计条数
+	 *   大货单（source≠sample 且 status=已发货）：计米数计条数
+	 * 按终态时间 update_date（东八区）归日；米数/条数取自明细 order_item（total_meters || rolls 求和），
+	 * 与 dailyFlow 完全同源——主表冗余字段历史数据缺失不可靠，不读主表
+	 * 缺数日补零保证曲线连续。返回：{ matched, days:[{date,meters,count}], total, avg, peak } ── */
+	async salesTrend(params = {}) {
+		const actor = await getActor(this)
+		if (actor.fail) return actor.fail
+		const cmd = uniCloud.database().command
+		const days = Math.min(Math.max(Number(params && params.days) || 30, 7), 90)
+		/* 东八区今天 0 点（统一工具），往前推 days-1 天 */
+		const startTs = east8DayStart() - (days - 1) * 24 * 3600 * 1000
+		const endTs = startTs + days * 24 * 3600 * 1000 // 区间上限 = 明日 0 点
+
+		/* 分页拉全区间终态单；$ne 兼容历史缺 kind 的单 */
+		const orders = []
+		for (let offset = 0; ; offset += PAGE) {
+			const res = await outboundCol()
+				.where({
+					kind: cmd.neq('return'),
+					status: cmd.in(['已发货', '已完成']),
+					update_date: cmd.gte(startTs).and(cmd.lt(endTs)),
+				})
+				.field({ source: true, update_date: true })
+				.skip(offset)
+				.limit(PAGE)
+				.get()
+			orders.push(...res.data)
+			if (res.data.length < PAGE) break
+		}
+
+		/* order_id → { 归日期, 是否打样 } 映射 */
+		const meta = {}
+		orders.forEach((o) => {
+			meta[o._id] = { day: east8Date(o.update_date || 0), sample: o.source === 'sample' }
+		})
+
+		/* 分批拉区间单明细，按单的日期归桶累加米数/条数（与 dailyFlow 完全同源：
+		 * 米数取 item.total_meters，历史行缺失用 rolls 细码求和兜底；打样不计条数） */
+		const bucket = {}
+		const ids = Object.keys(meta)
+		for (let c0 = 0; c0 < ids.length; c0 += 400) {
+			const part = ids.slice(c0, c0 + 400)
+			for (let offset = 0; ; offset += PAGE) {
+				const res = await itemCol()
+					.where({ order_id: cmd.in(part) })
+					.field({ order_id: true, count: true, total_meters: true, rolls: true })
+					.skip(offset)
+					.limit(PAGE)
+					.get()
+				res.data.forEach((it) => {
+					const m = meta[it.order_id]
+					if (!m) return
+					const meters = it.total_meters || (it.rolls || []).reduce((s, v) => s + (Number(v) || 0), 0)
+					const b = (bucket[m.day] = bucket[m.day] || { meters: 0, count: 0 })
+					b.meters += Number(meters) || 0
+					if (!m.sample) b.count += Number(it.count) || 0
+				})
+				if (res.data.length < PAGE) break
+			}
+		}
+
+		/* 逐日输出（缺数日补零），附区间汇总/日均/峰值 */
+		const out = []
+		for (let i = 0; i < days; i++) {
+			const d = east8Date(startTs + i * 24 * 3600 * 1000)
+			const b = bucket[d] || { meters: 0, count: 0 }
+			out.push({ date: d, meters: Math.round(b.meters * 10) / 10, count: b.count })
+		}
+		const totalMeters = Math.round(out.reduce((s, x) => s + x.meters, 0) * 10) / 10
+		return ok({
+			matched: orders.length, // 诊断用：区间内命中的终态单数（0=查询口径没匹配到单，>0=前端渲染问题）
+			days: out,
+			total: { meters: totalMeters, count: out.reduce((s, x) => s + x.count, 0) },
+			avg: Math.round((totalMeters / days) * 10) / 10,
+			peak: out.reduce((m, x) => (x.meters > m.meters ? x : m), out[0] || { date: '', meters: 0, count: 0 }),
+			})
+			},
+
+			/* ── 接口：近 N 天产品销售 Top（topProducts({ days, limit })）
+			 * 按品名（order_item.name）聚合米数/条数，条数降序取前 limit（缺省 10）。
+			 * 口径与 dailyFlow 一致：排除返厂、打样不计条数 ── */
+			async topProducts(params = {}) {
+			const actor = await getActor(this)
+			if (actor.fail) return actor.fail
+			const days = Math.min(Math.max(Number(params && params.days) || 30, 7), 90)
+			const limit = Math.min(Math.max(Number(params && params.limit) || 10, 3), 50)
+			/* 60s 实例缓存：榜单口径全局一致，免去每次「拉区间单 + 明细分页数十次往返」 */
+			const list = await cachedTop(`products|${days}|${limit}`, async () => {
+				const orders = await fetchTerminalOrders(days)
+				if (!orders.length) return []
+				const { items, sampleOf } = await fetchWindowItems(orders)
+				const cell = {}
+				items.forEach((it) => {
+					const name = it.name || ''
+					const c = (cell[name] = cell[name] || { name, meters: 0, count: 0 })
+					c.meters += Number(metersOf(it)) || 0
+					if (!sampleOf[it.order_id]) c.count += Number(it.count) || 0
+				})
+				return Object.values(cell)
+					.map((c) => ({ name: c.name, meters: Math.round(c.meters * 10) / 10, count: c.count }))
+					.sort((a, b) => b.count - a.count)
+					.slice(0, limit)
+			})
+			return ok({ list })
+			},
+
+			/* ── 接口：近 N 天客户销量 Top（topCustomers({ days, limit })）
+			* 按客户（order.customer）聚合米数/条数，条数降序取前 limit（缺省 10）。
+			* 口径与 dailyFlow 一致：排除返厂、打样不计条数 ── */
+			async topCustomers(params = {}) {
+			const actor = await getActor(this)
+			if (actor.fail) return actor.fail
+			const days = Math.min(Math.max(Number(params && params.days) || 30, 7), 90)
+			const limit = Math.min(Math.max(Number(params && params.limit) || 10, 3), 50)
+			const list = await cachedTop(`customers|${days}|${limit}`, async () => {
+				const orders = await fetchTerminalOrders(days)
+				if (!orders.length) return []
+				const custOf = {}
+				orders.forEach((o) => {
+					custOf[o._id] = o.customer || '未命名'
+				})
+				const { items, sampleOf } = await fetchWindowItems(orders)
+				const cell = {}
+				items.forEach((it) => {
+					const customer = custOf[it.order_id] || '未命名'
+					const c = (cell[customer] = cell[customer] || { customer, meters: 0, count: 0 })
+					c.meters += Number(metersOf(it)) || 0
+					if (!sampleOf[it.order_id]) c.count += Number(it.count) || 0
+				})
+				return Object.values(cell)
+					.map((c) => ({ customer: c.customer, meters: Math.round(c.meters * 10) / 10, count: c.count }))
+					.sort((a, b) => b.count - a.count)
+					.slice(0, limit)
+			})
+			return ok({ list })
+			},
+
+		/* ── 接口：近 N 天产品滞销 Top（slowMoving({ days, limit })）
+		 * 分母：当前有在库库存的品名（stock_roll.status='在库' 按 fabric_id 聚合卷数/米数）
+		 * 分子：区间内该品名的销售条数/米数——口径与 topProducts 完全一致（排除返厂、打样不计条数）
+		 * 排序：条数升序（0 条最前）→ 条数相同按在库米数降序（压货最多的先暴露）
+		 * 返回：{ list:[{ name, count, meters, stockMeters, stockRolls }] } ── */
+		async slowMoving(params = {}) {
+			const actor = await getActor(this)
+			if (actor.fail) return actor.fail
+			const days = Math.min(Math.max(Number(params && params.days) || 30, 7), 90)
+			const limit = Math.min(Math.max(Number(params && params.limit) || 10, 3), 50)
+			const list = await cachedTop(`slow|${days}|${limit}`, async () => {
+				const db = uniCloud.database()
+				const cmd = db.command
+				const $ = db.command.aggregate
+				/* 在库库存：聚合到「品名粒度」（卷数/米数），不把上万卷明细拉回云函数 */
+				const stockRes = await db
+					.collection('stock_roll')
+					.aggregate()
+					.match({ status: '在库' })
+					.group({ _id: '$fabric_id', rolls: $.sum(1), meters: $.sum($.ifNull(['$length', 0])) })
+					.end()
+				const stockRows = (stockRes.data || []).filter((r) => r._id)
+				if (!stockRows.length) return []
+				/* fabric_id → 品名（分批 in，避免单次条件超限） */
+				const nameOf = {}
+				const ids = stockRows.map((r) => r._id)
+				for (let i = 0; i < ids.length; i += 200) {
+					const part = ids.slice(i, i + 200)
+					const res = await db.collection('fabric').where({ _id: cmd.in(part) }).field({ name: true }).limit(200).get()
+					res.data.forEach((f) => {
+						nameOf[f._id] = f.name || ''
+					})
+				}
+				/* 按「品名」归并库存：历史可能同品名重复建档（多条 fabric_id），
+				 * 而销售侧按 name 聚合，两边必须同粒度，否则列表会出现同名重复行 */
+				const stockByName = {}
+				stockRows.forEach((r) => {
+					const name = nameOf[r._id] || '未知品名'
+					const s = (stockByName[name] = stockByName[name] || { stockMeters: 0, stockRolls: 0 })
+					s.stockMeters += Number(r.meters) || 0
+					s.stockRolls += Number(r.rolls) || 0
+				})
+				/* 区间销售：与 topProducts 同源同口径，只按品名汇总 */
+				const orders = await fetchTerminalOrders(days)
+				const sales = {}
+				if (orders.length) {
+					const { items, sampleOf } = await fetchWindowItems(orders)
+					items.forEach((it) => {
+						const name = it.name || ''
+						const c = (sales[name] = sales[name] || { count: 0, meters: 0 })
+						c.meters += Number(metersOf(it)) || 0
+						if (!sampleOf[it.order_id]) c.count += Number(it.count) || 0
+					})
+				}
+				return Object.keys(stockByName)
+					.map((name) => {
+						const s = sales[name] || { count: 0, meters: 0 }
+						return {
+							name,
+							count: s.count,
+							meters: Math.round(s.meters * 10) / 10,
+							stockMeters: Math.round(stockByName[name].stockMeters * 10) / 10,
+							stockRolls: stockByName[name].stockRolls,
+						}
+					})
+					.sort((a, b) => (a.count !== b.count ? a.count - b.count : b.stockMeters - a.stockMeters))
+					.slice(0, limit)
+			})
+			return ok({ list })
+		},
+			}

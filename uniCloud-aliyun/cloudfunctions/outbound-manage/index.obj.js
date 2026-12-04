@@ -33,8 +33,15 @@ function genShareToken() {
 
 /* ── 统一返回结构 / 鉴权：抽到 common/auth-common 公共模块 ── */
 const { ok, fail, getActor, isStaff, isSalesRole, actorName } = require('auth-common')
+const { genSerialNo, east8Now } = require('datetime-common')
+/* ── 首页统计口径：抽到 common/stats-common（与入库侧/首页聚合共用一份实现） ── */
+const { outboundTodayStats } = require('stats-common')
+
+/* 统计结果实例缓存：60s；出库统计按「是否按人隔离」区分 key，避免营业员看到全店数 */
+const STATS_TTL = 60 * 1000
+const _statsCache = new Map()
 /* 配货完成订阅消息通知（事务外副作用，内部静默失败） */
-const { notifyOrderAllocated } = require('notify-common')
+const { notifyOrderAllocated, notifyOrderCreated } = require('notify-common')
 
 /* 单行米数：优先 total_meters，兼容历史行（seed 数据无该字段） */
 function rowMeters(row) {
@@ -42,10 +49,10 @@ function rowMeters(row) {
 	return parseFloat((row.rolls || []).reduce((s, v) => s + v, 0).toFixed(1))
 }
 
-/* 打样快递单：交付方式为快递（remark 含「快递」，下单时写入“交付：快递”）。
+/* 打样快递单：交付方式为顺丰寄出（remark 含「顺丰/快递」，下单写入“交付：顺丰”，旧单为“交付：快递”）。
  * 历史打样单缺 remark 时按市场处理 */
 function isSampleExpress(o) {
-	return !!(o && o.source === 'sample' && /快递/.test(String(o.remark || '')))
+	return !!(o && o.source === 'sample' && /顺丰|快递/.test(String(o.remark || '')))
 }
 
 /* ── 主表记录 → 列表视图模型（不携带明细，避免列表页联表） ── */
@@ -89,6 +96,11 @@ function toView(o) {
 		expressConfirmBy: o.express_confirm_by || '',
 		/** 打样标签已打印（打印成功回执标记，列表页展示；历史单未打印为 false） */
 		labelPrinted: !!o.label_printed,
+		/** 收款冗余：已收金额 / 收款状态（未收|部分收款|已收清；未开单为「未收」） */
+		paid_amount: Math.round(Number(o.paid_amount || 0) * 100) / 100,
+		payment_status: o.payment_status || '未收',
+		/** 抹零金额（抹零结清留痕；未抹零为 0） */
+		write_off_amount: Math.round(Number(o.write_off_amount || 0) * 100) / 100,
 	}
 }
 
@@ -158,7 +170,63 @@ function buildOrderView(order, rows) {
 		labelPrintTime: order.label_print_time || 0,
 		/** 整单货款合计（开单后冗余写主表；明细无价的旧单兜底为 0） */
 		total_amount: Math.round(Number(order.total_amount || 0) * 100) / 100,
+		/** 收款冗余：已收金额 / 收款状态（未收|部分收款|已收清；未开单为「未收」） */
+		paid_amount: Math.round(Number(order.paid_amount || 0) * 100) / 100,
+		payment_status: order.payment_status || '未收',
+		/** 抹零金额（抹零结清留痕；未抹零为 0） */
+		write_off_amount: Math.round(Number(order.write_off_amount || 0) * 100) / 100,
 		items,
+	}
+}
+
+/* ── 收款状态判定：未收 / 部分收款 / 已收清（已收 + 抹零 ≥ 应收 且应收>0 为已收清） ── */
+function paymentStatusOf(paid, total, writeoff = 0) {
+	const settled = Math.round((Number(paid) || 0) + (Number(writeoff) || 0) * 100) / 100
+	if (total > 0 && settled >= total) return '已收清'
+	return settled > 0 ? '部分收款' : '未收'
+}
+
+/* 东八区自然日序号（86400000ms 为一日）：用于日期粒度的先后比较，
+ * 避免「日粒度输入 + 时刻粒度校验」误伤（如选今天但按正午落库被判为未来） */
+function dayIndexOf(ts) {
+	return Math.floor((Number(ts) + 8 * 3600 * 1000) / 86400000)
+}
+
+/* 收款方式内置默认：未配置时使用（与 dict-manage payMethodList / 前端回落默认保持一致） */
+const PAY_METHOD_DEFAULTS = ['微信', '支付宝', '现金', '银行转账', '其他']
+
+/* 可选收款方式：读 app-config（key='pay_methods'，由 dict-manage.payMethodSet 维护）；
+ * 未配置/读取异常 → 回落内置默认（不因配置缺失阻断记账） */
+async function payMethodOptions() {
+	try {
+		const res = await uniCloud.database().collection('app-config').where({ key: 'pay_methods' }).limit(1).get()
+		const row = (res.data || [])[0]
+		const arr = row && Array.isArray(row.value)
+			? row.value.map((x) => String(x || '').trim()).filter(Boolean).slice(0, 12)
+			: []
+		return arr.length ? arr : PAY_METHOD_DEFAULTS
+	} catch (e) {
+		return PAY_METHOD_DEFAULTS
+	}
+}
+
+/* 收款操作权限：admin 全部 / 仓管不可 / 营业员仅本人单（与开单同口径） */
+function paymentPermFail(actor, order) {
+	if (actor.roles.includes('admin')) return null
+	if (actor.roles.includes('warehouse')) return fail('仓管无权登记收款')
+	if (String(order.created_by || '') !== String(actor.uid)) return fail('无权为该订单登记收款')
+	return null
+}
+
+/* 收款流水 → 前端视图 */
+function toPaymentView(p) {
+	return {
+		id: p._id,
+		amount: Math.round(Number(p.amount || 0) * 100) / 100,
+		method: p.method || '其他',
+		paid_at: p.paid_at || p.create_date || 0,
+		remark: p.remark || '',
+		operator: p.operator || '',
 	}
 }
 
@@ -578,18 +646,10 @@ async function syncDemandOnly(db, orderId, existing, items, now, dropAllocRows =
  * 故把「已转发登记」本身作为客户只读查看的凭证，30 天后自动失效，需业务员重新转发 */
 const SHARE_TTL = 30 * 24 * 3600 * 1000
 
-/* 生成出库单号：CK + yyyyMMdd + 3 位序号
- * 云函数运行环境默认 UTC+0，这里按东八区（UTC+8）生成日期，避免凌晨创建的
+/* 生成出库单号：CK + 年月日 + 3 位序号（genSerialNo 统一实现，东八区口径）
+ * 云函数运行环境默认 UTC+0，统一工具按东八区生成日期，避免凌晨创建的
  * 单号/日期与前端本地日期错位，导致列表按「今天」筛选查不到 */
-async function nextNo() {
-	const now = new Date(Date.now() + 8 * 3600 * 1000)
-	const p = (x) => String(x).padStart(2, '0')
-	const prefix = `CK${String(now.getUTCFullYear()).slice(-2)}${p(now.getUTCMonth() + 1)}${p(now.getUTCDate())}`
-	const res = await orderCol().where({ no: new RegExp(`^${prefix}`) }).orderBy('no', 'desc').limit(1).get()
-	const last = res.data[0] && res.data[0].no || ''
-	const seq = last ? parseInt(last.slice(-3), 10) + 1 : 1
-	return `${prefix}${String(seq).padStart(3, '0')}`
-}
+const nextNo = () => genSerialNo(orderCol(), 'no', 'CK', 3)
 
 /* ── 回写客户统计：订单数 +1、最近下单日期（主表一单一客户，天然只计一次） ── */
 async function touchCustomers(customerId, date) {
@@ -628,49 +688,17 @@ module.exports = {
 	async stats() {
 		const actor = await getActor(this)
 		if (actor.fail) return actor.fail
-		const db = uniCloud.database()
-		const cmd = db.command
-		const $ = db.command.aggregate
-		// 云函数默认 UTC+0，按东八区计算「今天」0 点时间戳，与发货时间（东八区时间戳）对齐
-		const now = new Date(Date.now() + 8 * 3600 * 1000)
-		const p = (x) => String(x).padStart(2, '0')
-		const today = `${now.getUTCFullYear()}-${p(now.getUTCMonth() + 1)}-${p(now.getUTCDate())}`
-		const start = Date.parse(`${today}T00:00:00+08:00`)
-		const end = start + 24 * 3600 * 1000
-		const scope = isSalesRole(actor.roles) ? { created_by: actor.uid } : null
-		// 今日出货/返厂全员共享：按状态=已发货 + 当天 update_date 聚合 kind，无 created_by 限制
-		const shippedMatch = { status: '已发货', update_date: cmd.gte(start).and(cmd.lt(end)) }
-		const allocateWhere = scope ? { status: '待配货', ...scope } : { status: '待配货' }
-		const [todayRes, pendingRes, allocateRes, shippingRes, todayAllocateRes] = await Promise.all([
-			orderCol().aggregate()
-				.match(shippedMatch)
-				.group({ _id: '$kind', count: $.sum('$count') })
-				.end(),
-			orderCol().where(scope ? { status: '待确认', ...scope } : { status: '待确认' }).count(),
-			orderCol().where(allocateWhere).count(),
-			orderCol().where(scope ? { status: '待发货', ...scope } : { status: '待发货' }).count(),
-			orderCol().where({ ...allocateWhere, date: today }).count(),
-		])
-		// 按出库类型分组：out=出货，return=返厂（历史数据缺 kind 兜底出货）
-		let todayShip = 0
-		let todayBack = 0
-		todayRes.data.forEach((r) => {
-			if (r._id === 'return') todayBack = r.count || 0
-			else todayShip = r.count || 0
-		})
-		return ok({
-			todayShip,
-			todayBack,
-			todayBills: todayShip + todayBack,
-			todayCount: todayShip + todayBack,
-			pendingBills: pendingRes.total || 0,
-			allocateBills: allocateRes.total || 0,
-			todayAllocateBills: todayAllocateRes.total || 0,
-			shippingBills: shippingRes.total || 0,
-		})
+		/* 60s 实例缓存：营业员口径按 uid 隔离，仓管/管理员共享全店口径 */
+		const scoped = isSalesRole(actor.roles)
+		const key = scoped ? `out:${actor.uid}` : 'out:all'
+		const hit = _statsCache.get(key)
+		if (hit && Date.now() - hit.at < STATS_TTL) return ok(hit.data)
+		const data = await outboundTodayStats(actor)
+		_statsCache.set(key, { at: Date.now(), data })
+		return ok(data)
 	},
 
-	/* ── 接口：近 N 天每日出库条数（首页曲线图）
+	/* ── 接口：近 N 天每日出库条数（admin 首页曲线图）
 	 * 口径与报表（report-manage）的「条数」列严格一致：
 	 *   source !== 'sample'（$ne 同时覆盖历史缺省该字段的单）且 status = '已发货'
 	 *   → 大货 / 直接出库 / 返厂（返厂也是出仓，报表同样计入）
@@ -722,7 +750,7 @@ module.exports = {
 		return ok({ list })
 	},
 
-	/* ── 接口：近 N 天客户出货量排名（首页柱状图）
+	/* ── 接口：近 N 天客户出货量排名（admin 首页柱状图）
 	 * 口径与 dailyOutCount / 报表条数列完全一致：
 	 *   source≠sample 且 status='已发货'（打样单 count 是剪样段数，不计入条数）
 	 *   按完成时间 update_date（东八区）取近 N 天
@@ -772,7 +800,7 @@ module.exports = {
 		return ok({ list })
 	},
 
-	/* ── 接口：近 N 天产品（品名）出库排名（首页柱状图，与客户排名并排）
+	/* ── 接口：近 N 天产品（品名）出库排名（admin 首页柱状图，与客户排名并排）
 	 * 口径与 topCustomerOut / dailyOutCount / 报表条数列一致：source≠sample + 已发货 + update_date 近 N 天
 	 * 品名只存在于 order_item 明细，主表无该字段 → 需两步：
 	 *   1) 主表按口径取 order_id 集合（分页）
@@ -842,6 +870,24 @@ module.exports = {
 			.sort((a, b) => (b.count - a.count) || (b.meters - a.meters))
 			.slice(0, limit)
 		return ok({ list })
+	},
+
+	/* ── 接口：操作员列表（去重，admin 端筛选栏用）
+	 * 从历史订单里 distinct 出所有出现过的操作员姓名 ── */
+	async operators() {
+		const actor = await getActor(this)
+		if (actor.fail) return actor.fail
+		try {
+			const res = await orderCol().field({ operator: true }).limit(1000).get()
+			const set = new Set()
+			res.data.forEach((o) => {
+				const op = String(o.operator || '').trim()
+				if (op) set.add(op)
+			})
+			return ok({ list: Array.from(set).sort((a, b) => a.localeCompare(b, 'zh-Hans-CN')) })
+		} catch (e) {
+			return fail('OPERATORS_FAIL', e.message)
+		}
 	},
 
 	/* ── 接口：出库单列表（主表一单一行，天然准确分页）
@@ -926,17 +972,31 @@ module.exports = {
 		}
 		const where = conds.length === 1 ? conds[0] : conds.length > 1 ? cmd.and(conds) : {}
 
-		/* 计数与取数互不依赖，并发执行（旧实现先 count 再查询，串行多一次往返） */
+		/* 计数与取数互不依赖，并发执行（旧实现先 count 再查询，串行多一次往返）；
+		   count 只在首页执行：翻页时前端已有总数，省一次全条件计数。
+		   同时按 toView 实际用到的字段做投影，不再把整单（含明细/面单图片等）拉回云函数 */
+		const isFirstPage = p === 1
 		const [cnt, res] = await Promise.all([
-			orderCol().where(where).count(),
+			isFirstPage ? orderCol().where(where).count() : Promise.resolve(null),
 			orderCol()
 				.where(where)
+				.field({
+					_id: true, no: true, customer: true, customer_id: true, operator: true, created_by: true,
+					created_name: true, count: true, date: true, time: true, status: true,
+					remark: true, total_meters: true, demand_meters: true, demand_count: true,
+					source: true, kind: true, create_date: true, update_date: true,
+					express_image: true, express_no: true, receiver: true, receiver_phone: true,
+					address: true, express_confirmed: true, express_confirm_time: true,
+					express_confirm_by: true, label_printed: true, paid_amount: true,
+					payment_status: true, write_off_amount: true,
+				})
 				.orderBy('create_date', 'desc')
 				.skip((p - 1) * ps)
 				.limit(ps)
 				.get(),
 		])
-		const total = cnt.total || 0
+		/* 翻页不带 total（undefined 序列化后丢弃，前端保留已有总数） */
+		const total = isFirstPage ? cnt.total || 0 : undefined
 		const list = res.data.map(toView)
 
 		/* 批量同步客户档案最新名称（company||name，与登记显示规则一致），
@@ -1015,33 +1075,15 @@ module.exports = {
 			total,
 			page: p,
 			pageSize: ps,
-			hasMore: p * ps < total,
+			/* 翻页没有 total 时用本页是否满页判断（与 quick-order 同口径） */
+			hasMore: isFirstPage ? p * ps < (total || 0) : res.data.length >= ps,
 		})
-	},
-
-	/* ── 接口：操作员列表（去重）
-	 * admin 端筛选栏用：从历史订单里 distinct 出所有出现过的操作员姓名
-	 * 仅 admin/仓管角色可调用（普通营业员也开放以便自助筛选自己的单） */
-	async operators() {
-		const actor = await getActor(this)
-		if (actor.fail) return actor.fail
-		try {
-			const res = await orderCol().field({ operator: true }).limit(1000).get()
-			const set = new Set()
-			res.data.forEach((o) => {
-				const op = String(o.operator || '').trim()
-				if (op) set.add(op)
-			})
-			return ok({ list: Array.from(set).sort((a, b) => a.localeCompare(b, 'zh-Hans-CN')) })
-		} catch (e) {
-			return fail('OPERATORS_FAIL', e.message)
-		}
 	},
 
 	/* ── 接口：出库单详情（按 id / 单号 / 分享 token 查询，返回整单聚合视图）
 	 * 读权限：全员共享（任意已登录用户可看任意单据的详情——与「报表行点击 → 详情」语义一致）
 	 * 持 share_token 的访问（未带 id/no）视作分享只读视图，前端按 accessMode 隐藏写操作 UI
-	 * 写操作（confirm/ship/cancel/reopen/update/sampleAllocate/saveExpress/confirmExpress/markLabelPrinted）：
+	 * 写操作（confirm/ship/cancel/reopen/update/sampleAllocate/saveExpress/markLabelPrinted）：
 	 *   营业员仅限 created_by=uid；仓管/管理员按 staff 角色控制——不会被本次改动影响 ── */
 	async get(params) {
 		const actor = await getActor(this)
@@ -1078,23 +1120,53 @@ module.exports = {
 	async create(params) {
 		const actor = await getActor(this)
 		if (actor.fail) return actor.fail
-		const { items = [], source = 'direct', delivery = '', kind = 'out', remark = '' } = params || {}
+		const { items = [], source = 'direct', delivery = '', kind = 'out', remark = '', requestId = '' } = params || {}
 		if (!Array.isArray(items) || !items.length) return fail('出货清单为空')
 		// 营业员只能下 sales/sample 单；仓管/管理员可 direct 或 sales/sample
 		const isSales = source === 'sales' || source === 'sample' || isSalesRole(actor.roles)
-		// 打样单交付方式：market=带市场，express=快递，self=自取（轻量写入主表 remark 展示）
-		const DELIVERY_TEXT = { express: '交付：快递', market: '交付：市场', self: '交付：自取' }
+		// 打样单交付方式：market=带市场，express=顺丰寄出，self=自提（轻量写入主表 remark 展示；
+		// 历史单存「交付：自取」「交付：快递」，解析端新旧词都认）
+		const DELIVERY_TEXT = { express: '交付：顺丰', market: '交付：市场', self: '交付：自提' }
 		const deliveryText = source === 'sample' ? (DELIVERY_TEXT[delivery] || '') : ''
 		// 下单备注（选填）与交付方式同存 remark：展示端按「交付：X」标记拆分（fmtSampleDelivery / fmtRemarkNote），
-		// 快递判定 isSampleExpress 只测 /快递/，合并后不受影响
+		// 快递判定 isSampleExpress 只测 /顺丰|快递/，合并后不受影响
 		const remarkText = [deliveryText, String(remark || '').trim()].filter(Boolean).join(' · ')
 		const db = uniCloud.database()
-		const now = new Date(Date.now() + 8 * 3600 * 1000) // 云函数默认 UTC+0，转东八区生成日期
-		const p = (x) => String(x).padStart(2, '0')
-		const date = `${now.getUTCFullYear()}-${p(now.getUTCMonth() + 1)}-${p(now.getUTCDate())}`
-		const time = `${p(now.getUTCHours())}:${p(now.getUTCMinutes())}`
+		const { date, time } = east8Now() // 东八区日期时间（统一工具）
 		const ts = Date.now()
 		const customer = (items.find((it) => it.customer) || {}).customer || ''
+
+		/* ── 幂等：同一用户重复提交同一 requestId 直接回填已创建的单，杜绝重复下单 ──
+		 * 前端每次「开始一轮新的下单」生成一次 requestId，提交时随单带上。
+		 * 覆盖场景：按钮连点、请求超时后用户重试、网络层异常导致的重复请求。
+		 * 窗口取 10 分钟——足够覆盖一次下单往返，又不会对「同一清单故意再下一单」误判；
+		 *「继续下单」会在前端主动换新的 requestId。
+		 * 归属口径必须与主表写入一致：营业员单落 created_by=uid，仓管直接出库单 created_by 为空串，
+		 * 否则同一幂等键会被误判成「查不到」而放过重复提交。
+		 * 建议在 order 表建 (created_by, request_id) 复合索引，命中索引时该查询约数毫秒。 */
+		const idemKey = String(requestId || '').trim()
+		if (idemKey) {
+			const dupWhere = {
+				request_id: idemKey,
+				created_by: isSales ? String(actor.uid || '') : '',
+				create_date: db.command.gt(ts - 10 * 60 * 1000),
+			}
+			const dupRes = await db
+				.collection('order')
+				.where(dupWhere)
+				.orderBy('create_date', 'desc')
+				.limit(1)
+				.get()
+			const dup = (dupRes && dupRes.data && dupRes.data[0]) || null
+			if (dup) {
+				return ok({
+					no: dup.no, id: dup._id, share_token: dup.share_token || '',
+					count: dup.item_count || 0, deducted: 0, touched: 0,
+					/** 前端据此提示「已提交过」并直接进成功页 */
+					duplicate: true,
+				})
+			}
+		}
 
 		// 明细文档（不含主表冗余字段）
 		const docs = items
@@ -1161,6 +1233,8 @@ module.exports = {
 			count: 0,
 			total_meters: 0,
 			item_count: 0,
+			/** 幂等键：前端一轮下单一个，云端凭此拦截重复提交（空串表示未启用幂等） */
+			request_id: idemKey,
 			/** 分享 token：转发链接用（前端 onShareAppMessage 拼 share_token 进入只读视图） */
 			share_token: genShareToken(),
 			create_date: ts,
@@ -1179,6 +1253,8 @@ module.exports = {
 		try {
 			const orderRes = await transaction.collection('order').add(orderDoc)
 			const orderId = orderRes.id
+			// 明细逐条写入：uniCloud 事务对象的 add 只支持单文档（传数组会报
+			// createMany is not a function），这里是必须的事务语义，不做批量优化
 			for (const d of docs) {
 				await transaction.collection('order_item').add({ ...d, order_id: orderId })
 			}
@@ -1200,13 +1276,18 @@ module.exports = {
 				})
 			}
 			await transaction.commit()
-			// 事务外副作用：回写客户统计（辅助数据，失败不影响出库账实一致，仅影响档案汇总）
+			/* 事务外副作用：回写客户统计 + 新单通知全体仓管，两者互不依赖，
+			 * 并行执行把「串行累加」的等待收敛为「取较慢者」，缩短前端到成功页的耗时。
+			 * 失败一律忽略（辅助数据/通知，不影响出库账实一致）
+			 * 通知范围：仅营业员/打样下单（进入「待配货」）通知；仓管直接建单不通知——
+			 * 建单人即配货人，无信息差（与 allocated 通知的 no_receiver 口径一致） */
 			let touched = 0
-			try {
-				touched = await touchCustomers(orderDoc.customer_id, date)
-			} catch (e) {
-				// 客户统计失败忽略
-			}
+			await Promise.all([
+				touchCustomers(orderDoc.customer_id, date).then((n) => { touched = n }).catch(() => {}),
+				isSales
+					? notifyOrderCreated({ _id: orderId, no, customer: orderDoc.customer }, actorName(actor.user), orderDoc.status).catch(() => {})
+					: Promise.resolve(),
+			])
 			return ok({ no, id: orderId, share_token: orderDoc.share_token, count: docs.length, deducted: uniqRollIds.length, touched })
 		} catch (e) {
 			await transaction.rollback().catch(() => {})
@@ -1417,32 +1498,6 @@ module.exports = {
 		return ok({ id: order._id, no: order.no })
 	},
 
-	/* ── 接口：门市确认快递信息（历史遗留，仅供旧前端兜底调用）
-	 * 旧流程：打样快递单配货后由营业员核对快递面单并确认，方可剪样完成；
-	 * 新流程打样单取样配货即「已完成」，不再产生待确认/待剪样中间态，前端不再调用 ── */
-	async confirmExpress(params) {
-		const actor = await getActor(this)
-		if (actor.fail) return actor.fail
-		const { id, no } = params || {}
-		if (!id && !no) return fail('缺少出库单id或单号')
-		const order = await findOrder(id, no)
-		if (!order) return fail('出库单不存在')
-		if (order.source !== 'sample') return fail('该单据不是打样订单')
-		if (!isSampleExpress(order)) return fail('非快递交付的打样单无需确认')
-		if (order.status !== '待剪样' && order.status !== '配货中') return fail('仅待剪样状态可确认快递信息')
-		if (!order.express_image) return fail('仓库尚未上传快递面单图片，暂无法确认')
-		if (isSalesRole(actor.roles) && String(order.created_by || '') !== String(actor.uid)) {
-			return fail('无权确认该订单')
-		}
-		await orderCol().doc(order._id).update({
-			express_confirmed: true,
-			express_confirm_time: Date.now(),
-			express_confirm_by: actorName(actor.user),
-			update_date: Date.now(),
-		})
-		return ok({ id: order._id, no: order.no })
-	},
-
 	/* ── 接口：开单 / 定价（待确认、待发货可开单与改价；已发货只读不可改）
 	 * rows: [{ itemId, unit, price }]，unit：meters=按米计价 / count=按条计价，
 	 *   price 为计价单位下的单价（免费行填 0）；
@@ -1523,6 +1578,161 @@ module.exports = {
 			await transaction.rollback().catch(() => {})
 			return fail('开单失败：' + (e.message || e))
 		}
+	},
+
+	/* ── 接口：登记收款 addPayment({ id/no, amount, method, paidAt, remark, requestId })
+	 * payment_record 新增流水 + 事务内主表 paid_amount 增量 / 收款状态同步（并发安全）；
+	 * 权限：admin 全部 / 营业员仅本人单 / 仓管不可（paymentPermFail）；
+	 * 前置：非打样/返厂、已开单（total_amount>0）、金额>0、收款日期不可晚于今天（东八区日粒度比较）；
+	 * 幂等：requestId 与 create 同策略——10 分钟窗口内同键直接回填已登记流水 ── */
+	async addPayment(params) {
+		const actor = await getActor(this)
+		if (actor.fail) return actor.fail
+		const { id, no, amount, method = '其他', paidAt = 0, remark = '', requestId = '' } = params || {}
+		if (!id && !no) return fail('缺少出库单id或单号')
+		const order = await findOrder(id, no)
+		if (!order) return fail('出库单不存在')
+		if (order.source === 'sample') return fail('打样单无货款，无需登记收款')
+		if (order.kind === 'return') return fail('返厂单无货款，无需登记收款')
+		const total = Math.round(Number(order.total_amount || 0) * 100) / 100
+		if (!(total > 0)) return fail('本单未开单，请先开单再登记收款')
+		const denied = paymentPermFail(actor, order)
+		if (denied) return denied
+		const amt = Math.round(Number(amount) * 100) / 100
+		if (!isFinite(amt) || amt <= 0) return fail('收款金额需大于0')
+		/* 收款方式：必须命中可选列表（配置或内置默认），超长直接报错而非静默截断 */
+		const m = String(method || '').trim()
+		if (!m) return fail('请选择收款方式')
+		if (m.length > 12) return fail('收款方式名称过长（最多 12 字）')
+		const methodOptions = await payMethodOptions()
+		if (!methodOptions.includes(m)) return fail('收款方式不在可选范围内，请刷新后重试')
+		const paidTs = paidAt ? Number(paidAt) : Date.now()
+		/* 日期粒度校验：允许今天任意时刻（含上午），仅禁止未来日期；
+		 * 前端 picker 已限制 end=今天，此处为防绕过的兜底 —— */
+		if (!isFinite(paidTs) || paidTs <= 0) return fail('收款日期无效')
+		if (dayIndexOf(paidTs) > dayIndexOf(Date.now())) return fail('收款日期不能晚于今天')
+		const db = uniCloud.database()
+		const cmd = db.command
+		const now = Date.now()
+		/* 幂等：同 requestId 10 分钟窗口内直接回填 */
+		const idemKey = String(requestId || '').trim()
+		if (idemKey) {
+			const dup = await db
+				.collection('payment_record')
+				.where({
+					request_id: idemKey,
+					created_by: String(actor.uid || ''),
+					create_date: cmd.gt(now - 10 * 60 * 1000),
+				})
+				.orderBy('create_date', 'desc')
+				.limit(1)
+				.get()
+			const hit = dup.data && dup.data[0]
+			if (hit) return ok({ id: order._id, no: order.no, payment: toPaymentView(hit), duplicated: true })
+		}
+		const paymentDoc = {
+			order_id: order._id,
+			order_no: order.no || '',
+			customer_id: order.customer_id || '',
+			customer: order.customer || '',
+			amount: amt,
+			method: m,
+			paid_at: paidTs,
+			remark: String(remark || '').trim().slice(0, 200),
+			operator: actorName(actor.user),
+			created_by: String(actor.uid || ''),
+			request_id: idemKey,
+			create_date: now,
+		}
+		const transaction = await db.startTransaction()
+		try {
+			const chk = await transaction.collection('order').doc(order._id).get()
+			const cur = Array.isArray(chk.data) ? chk.data[0] : chk.data
+			if (!cur) throw new Error('订单状态已变化，请刷新后重试')
+			const payRes = await transaction.collection('payment_record').add(paymentDoc)
+			const paid = Math.round((Number(cur.paid_amount || 0) + amt) * 100) / 100
+			const orderTotal = Math.round(Number(cur.total_amount || 0) * 100) / 100
+			await transaction.collection('order').doc(order._id).update({
+				paid_amount: paid,
+				payment_status: paymentStatusOf(paid, orderTotal, cur.write_off_amount),
+				update_date: now,
+			})
+			await transaction.commit()
+			return ok({
+				id: order._id,
+				no: order.no,
+				paid_amount: paid,
+				payment_status: paymentStatusOf(paid, orderTotal, cur.write_off_amount),
+				payment: toPaymentView({ ...paymentDoc, _id: payRes.id }),
+			})
+		} catch (e) {
+			await transaction.rollback().catch(() => {})
+			return fail('登记收款失败：' + (e.message || e))
+		}
+	},
+
+	/* ── 接口：收款流水列表 listPayments({ id/no })
+	 * 返回 { list, paid_amount, total_amount, payment_status }，供收款弹窗展示已收金额与最近流水 ── */
+	async listPayments(params) {
+		const actor = await getActor(this)
+		if (actor.fail) return actor.fail
+		const { id, no } = params || {}
+		if (!id && !no) return fail('缺少出库单id或单号')
+		const order = await findOrder(id, no)
+		if (!order) return fail('出库单不存在')
+		const denied = paymentPermFail(actor, order)
+		if (denied) return denied
+		const res = await uniCloud.database()
+			.collection('payment_record')
+			.where({ order_id: order._id })
+			.orderBy('paid_at', 'desc')
+			.limit(100)
+			.get()
+		return ok({
+			list: (res.data || []).map(toPaymentView),
+			paid_amount: Math.round(Number(order.paid_amount || 0) * 100) / 100,
+			total_amount: Math.round(Number(order.total_amount || 0) * 100) / 100,
+			write_off_amount: Math.round(Number(order.write_off_amount || 0) * 100) / 100,
+			payment_status: order.payment_status || '未收',
+		})
+	},
+
+	/* ── 接口：抹零结清 writeOff({ id/no })
+	 * 未结算 = total - paid - 已抹零；将其整体记为抹零（write_off_amount 留痕 + 抹零人/时间），
+	 * 本单标记已收清（零头不再追讨）；权限与登记收款同口径；
+	 * 前置：非打样/返厂、已开单、未结算>0；已结清/重复抹零直接拒绝 ── */
+	async writeOff(params) {
+		const actor = await getActor(this)
+		if (actor.fail) return actor.fail
+		const { id, no } = params || {}
+		if (!id && !no) return fail('缺少出库单id或单号')
+		const order = await findOrder(id, no)
+		if (!order) return fail('出库单不存在')
+		if (order.source === 'sample') return fail('打样单无货款，无需抹零')
+		if (order.kind === 'return') return fail('返厂单无货款，无需抹零')
+		const denied = paymentPermFail(actor, order)
+		if (denied) return denied
+		const total = Math.round(Number(order.total_amount || 0) * 100) / 100
+		if (!(total > 0)) return fail('本单未开单，无需抹零')
+		const paid = Math.round(Number(order.paid_amount || 0) * 100) / 100
+		const prev = Math.round(Number(order.write_off_amount || 0) * 100) / 100
+		const rest = Math.round((total - paid - prev) * 100) / 100
+		if (rest <= 0) return fail('本单已结清，无需抹零')
+		const now = Date.now()
+		await orderCol().doc(order._id).update({
+			write_off_amount: rest,
+			write_off_by: String(actor.uid || ''),
+			write_off_name: actorName(actor.user),
+			write_off_date: now,
+			payment_status: paymentStatusOf(paid, total, rest),
+			update_date: now,
+		})
+		return ok({
+			id: order._id,
+			no: order.no,
+			write_off_amount: rest,
+			payment_status: paymentStatusOf(paid, total, rest),
+		})
 	},
 
 	/* ── 接口：打样配货（待配货 → 已完成，仓管在库存细码上扣除打样米数）

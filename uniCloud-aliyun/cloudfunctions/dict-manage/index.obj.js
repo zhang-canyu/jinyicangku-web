@@ -15,10 +15,13 @@
  *     locationRemoveZone / locationAddLoc / locationRemoveLoc
  *     printerBind / printerUpdate / printerRemove / printerList /
  *     printerPrint / printerTasks / printerQuery
+ *     payQrGet / payQrSet（收款二维码配置，app-config 集合，设置仅管理员）
+ *     payMethodList / payMethodSet（收款方式配置，app-config 集合，设置仅管理员）
  * ════════════════════════════════════════════════════════════════════ */
 
 /* ── 统一返回结构 / 鉴权：抽到 common/auth-common 公共模块 ── */
-const { ok, fail, getActor, checkAdmin, checkEditor, checkStaff } = require('auth-common')
+const { ok, fail, getActor, checkAdmin, checkEditor, checkStaff, isStaff, isSalesRole, actorName } = require('auth-common')
+const { fetchAll } = require('db-common')
 
 const xpyun = require('xpyun-print')
 
@@ -197,29 +200,7 @@ function locationRollCol() {
 	return _locationRollCol
 }
 
-/* 分页拉取集合下全部匹配记录：云函数单次 get 默认只返回 100 条，库位数据量可超百
- * （如导入整区 100 条后总量破百），不分页会静默截断 —— 典型症状：库位设置页只显示一部分库位，
- * 而盘点页因分页拉全故显示完整。固定每页 200 循环拼全；
- * orders 形如 [['_id','asc']]，跨页排序稳定防漏重（_id 递增，与原有自然顺序基本一致）。
- * 注：与 stocktake-manage 内同名实现保持同源，未抽公共模块以免新增模块带来的部署联动。 */
-async function locationFetchAll(col, where, fields = [], orders = []) {
-	const out = []
-	const pageSize = 200
-	for (let offset = 0; ; offset += pageSize) {
-		let q = col.where(where)
-		orders.forEach(([key, dir]) => {
-			q = q.orderBy(key, dir)
-		})
-		q = q.skip(offset).limit(pageSize)
-		if (fields.length) {
-			q = q.field(fields.reduce((o, k) => ((o[k] = true), o), {}))
-		}
-		const res = await q.get()
-		out.push(...res.data)
-		if (res.data.length < pageSize) break
-	}
-	return out
-}
+/* 分页拉全走 db-common 统一实现（fetchAll，原 locationFetchAll 拷贝已消除） */
 
 /* 区内库位按库位号自然升序（行-列数字从小到大）。
  * 不能直接按 code 字符串排：字典序会把 C1-10 排到 C1-2 前面（'10' < '2'），格子顺序就乱了。
@@ -261,7 +242,7 @@ const locationMethods = {
 		/* 库区分页拉全（区数量少，orderBy 单页即可）；库位必须分页：单次 get 上限 100 条，
 		 * 超出即静默截断，导致设置页只显示一部分库位 */
 		const zoneRes = await locationZoneCol().orderBy('sort', 'asc').get()
-		const locs = await locationFetchAll(locationLocCol(), {}, ['zone_id', 'code', 'status'], [['_id', 'asc']])
+		const locs = await fetchAll(locationLocCol(), {}, ['zone_id', 'code', 'status'], [['_id', 'asc']])
 		const byZone = {}
 		locs.forEach((l) => {
 			const k = l.zone_id
@@ -282,7 +263,7 @@ const locationMethods = {
 	async locationListOptions() {
 		const zoneRes = await locationZoneCol().orderBy('sort', 'asc').get()
 		/* 该接口供出入库等选择器使用：同样必须分页拉全，否则总量超 100 条后库位选择器会缺项 */
-		const locs = await locationFetchAll(
+		const locs = await fetchAll(
 			locationLocCol(),
 			{ status: uniCloud.database().command.neq(0) },
 			['zone_id', 'code'],
@@ -345,7 +326,7 @@ const locationMethods = {
 		const { id } = params || {}
 		if (!id) return fail('缺少区id')
 		/* 分页拉全：超 100 条时截断会漏掉部分库位，导致「区下仍有在库布卷」漏检而误删整区 */
-		const locs = await locationFetchAll(locationLocCol(), { zone_id: id }, ['code'], [['_id', 'asc']])
+		const locs = await fetchAll(locationLocCol(), { zone_id: id }, ['code'], [['_id', 'asc']])
 		if (locs.length) {
 			const codes = [...new Set(locs.map((l) => (l.code || '').trim()).filter(Boolean))]
 			if (codes.length) {
@@ -386,7 +367,7 @@ const locationMethods = {
 		/* 区内去重：按归一化紧凑码比对，防止同位置的新（A5-10）/旧（A-5-10）编码并存 */
 		const normLoc = (c) => String(c || '').trim().toUpperCase().replace(/^([A-Za-z])-/, '$1')
 		/* 分页拉全：单区库位超 100 条时截断会导致查重漏判，放进重复编码 */
-		const locs = await locationFetchAll(locationLocCol(), { zone_id: zoneId }, ['code'], [['_id', 'asc']])
+		const locs = await fetchAll(locationLocCol(), { zone_id: zoneId }, ['code'], [['_id', 'asc']])
 		const dup = locs.find((l) => normLoc(l.code) === normLoc(code))
 		if (dup) return fail(`该区下已存在此库位编码「${dup.code}」，请勿重复添加`)
 		const now = Date.now()
@@ -547,9 +528,6 @@ async function printerPickPrinter({ sn }) {
 	const l = await printerCol().where({ enabled: true, ...slot }).orderBy('create_date', 'desc').limit(1).get()
 	return l.data && l.data[0] ? l.data[0] : null
 }
-
-/* 从 auth-common 复用角色判定（isStaff / isSalesRole / actorName） */
-const { isStaff, isSalesRole, actorName } = require('auth-common')
 
 const printerMethods = {
 	/* ── 绑定/更换打印机（仅仓管级）──
@@ -824,7 +802,124 @@ const printerMethods = {
 }
 
 /* ════════════════════════════════════════════════════════════════════
- * 导出（合并 3 块方法）
+ * 应用配置（app-config 集合，单行 key-value）
  * ════════════════════════════════════════════════════════════════════ */
 
-module.exports = Object.assign({}, customerMethods, locationMethods, printerMethods)
+let _configCol = null
+function configCol() {
+	if (!_configCol) _configCol = uniCloud.database().collection('app-config')
+	return _configCol
+}
+
+/* 收款方式内置默认：未配置时使用；顺序即下拉顺序。
+ * 与 outbound-manage 的 addPayment 白名单默认、前端 usePayment 的回落默认保持一致 */
+const PAY_METHOD_DEFAULTS = ['微信', '支付宝', '现金', '银行转账', '其他']
+
+/* ── 配置读取实例缓存（60s）──
+ * 收款二维码/收款方式属低频变更，却在登记收款弹窗、账单预览、打印页被反复读取；
+ * 写入时主动清空本实例缓存，跨实例最多延迟 60s（TTL 兜底） */
+const CFG_CACHE_TTL = 60 * 1000
+const _cfgCache = new Map()
+function cfgCacheGet(key) {
+	const hit = _cfgCache.get(key)
+	return hit && Date.now() - hit.at < CFG_CACHE_TTL ? hit.data : null
+}
+function cfgCacheSet(key, data) {
+	_cfgCache.set(key, { at: Date.now(), data })
+	return data
+}
+
+const configMethods = {
+	/* ── 收款二维码：读取（登录可读；打印预览/账单页全员要用） ──
+	 * 返回 { fileId, updateTime }，未配置返回 { fileId: '' }
+	 * fileId 为 uniCloud 云存储 ID，页面 <image> 可直接用；
+	 * canvas 绘制由前端 getTempFileURL 换临时 https URL（canvas 不能直接加载 fileID） */
+	async payQrGet() {
+		const actor = await getActor(this)
+		if (actor.fail) return actor.fail
+		const hit = cfgCacheGet('pay_qr')
+		if (hit) return ok(hit)
+		const res = await configCol().where({ key: 'pay_qr' }).limit(1).get()
+		const row = (res.data || [])[0]
+		return ok(
+			cfgCacheSet('pay_qr', {
+				fileId: row ? String(row.value || '') : '',
+				updateTime: row ? row.update_date || row.create_date || 0 : 0,
+			})
+		)
+	},
+
+	/* ── 收款二维码：设置/清除（仅管理员；fileId 传空串即清除） ── */
+	async payQrSet(params) {
+		const adminFail = await checkAdmin(this)
+		if (adminFail) return adminFail
+		const { fileId = '' } = params || {}
+		const value = String(fileId).trim()
+		const now = Date.now()
+		const res = await configCol().where({ key: 'pay_qr' }).limit(1).get()
+		const row = (res.data || [])[0]
+		if (row) {
+			await configCol().doc(row._id).update({ value, update_date: now })
+		} else {
+			await configCol().add({ key: 'pay_qr', value, create_date: now, update_date: now })
+		}
+		_cfgCache.delete('pay_qr')
+		return ok({ fileId: value, updateTime: now })
+	},
+
+	/* ── 收款方式：读取列表（登录可读；登记收款弹窗的下拉数据源） ──
+	 * 配置存 app-config（key='pay_methods'，value 为字符串数组，顺序即下拉顺序）；
+	 * 未配置/配置非法 → 回落内置默认 PAY_METHOD_DEFAULTS */
+	async payMethodList() {
+		const actor = await getActor(this)
+		if (actor.fail) return actor.fail
+		const hit = cfgCacheGet('pay_methods')
+		if (hit) return ok(hit)
+		const res = await configCol().where({ key: 'pay_methods' }).limit(1).get()
+		const row = (res.data || [])[0]
+		const raw = row ? row.value : null
+		const list = Array.isArray(raw)
+			? raw.map((x) => String(x || '').trim()).filter(Boolean).slice(0, 12)
+			: []
+		return ok(
+			cfgCacheSet('pay_methods', {
+				list: list.length ? list : PAY_METHOD_DEFAULTS.slice(),
+				updateTime: row ? row.update_date || row.create_date || 0 : 0,
+			})
+		)
+	},
+
+	/* ── 收款方式：设置（仅管理员）
+	 * 入参 list 为字符串数组：自动去空、去重、限 12 项、单项最多 12 字（超长直接报错，不做静默截断）；
+	 * 传空数组/全空项 → 拒绝（至少保留一项），如需恢复默认可传默认五项 */
+	async payMethodSet(params) {
+		const adminFail = await checkAdmin(this)
+		if (adminFail) return adminFail
+		const { list = [] } = params || {}
+		const cleaned = []
+		for (const item of Array.isArray(list) ? list : []) {
+			const name = String(item || '').trim()
+			if (!name) continue
+			if (name.length > 12) return fail(`收款方式名称最多 12 个字：${name}`)
+			if (!cleaned.includes(name)) cleaned.push(name)
+			if (cleaned.length >= 12) break
+		}
+		if (!cleaned.length) return fail('收款方式至少保留一项')
+		const now = Date.now()
+		const res = await configCol().where({ key: 'pay_methods' }).limit(1).get()
+		const row = (res.data || [])[0]
+		if (row) {
+			await configCol().doc(row._id).update({ value: cleaned, update_date: now })
+		} else {
+			await configCol().add({ key: 'pay_methods', value: cleaned, create_date: now, update_date: now })
+		}
+		_cfgCache.delete('pay_methods')
+		return ok({ list: cleaned, updateTime: now })
+	},
+}
+
+/* ════════════════════════════════════════════════════════════════════
+ * 导出（合并 4 块方法）
+ * ════════════════════════════════════════════════════════════════════ */
+
+module.exports = Object.assign({}, customerMethods, locationMethods, printerMethods, configMethods)

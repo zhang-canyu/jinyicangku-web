@@ -68,6 +68,22 @@ module.exports = async function (params = {}) {
     },
     wx_unionid: unionid
   }
+  /* 项目级安全加固（升级 uni-id-pages 插件时注意保留）：
+   * 已绑定微信的用户禁止静默换绑——若放行，手机外借时账号的微信登录权可被
+   * 静默转移到任意微信。换绑必须由管理员在用户管理中解绑后，再重新绑定 */
+  try {
+    const userRes = await uniCloud.database().collection('uni-id-users').doc(uid).get()
+    const curWxOpenid = userRes.data[0] && userRes.data[0].wx_openid
+    const curOpenid = curWxOpenid && (curWxOpenid[`${weixinPlatform}_${appId}`] || curWxOpenid[weixinPlatform])
+    if (curOpenid && curOpenid !== openid) {
+      throw {
+        errCode: ERROR.BIND_CONFLICT
+      }
+    }
+  } catch (e) {
+    // 仅拦截换绑场景：BIND_CONFLICT 原样抛出，其余（如查询异常）不阻断正常绑定
+    if (e && e.errCode === ERROR.BIND_CONFLICT) throw e
+  }
   await preBind.call(this, {
     uid,
     bindAccount,

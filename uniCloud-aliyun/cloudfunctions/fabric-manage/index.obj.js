@@ -1,12 +1,5 @@
 'use strict'
 
-/* ── 临时调试日志（定位「颜色加载卡住 / 颜色不全」）──
- * 排查完成后把 DEBUG 改为 false 即可静音；也可搜索 [fabric-debug] 整段删除 */
-const DEBUG = true
-function dlog(...args) {
-	if (DEBUG) console.log('[fabric-debug]', ...args)
-}
-
 /* 惰性获取集合引用 */
 let _fab = null
 let _color = null
@@ -21,6 +14,73 @@ function colColor() {
 
 /* ── 统一返回结构 / 鉴权：抽到 common/auth-common 公共模块 ── */
 const { ok, fail, getActor, checkAdmin, checkEditor } = require('auth-common')
+
+/* ── 选择器数据实例缓存（60s）──
+ * listOptions 每次都要全表分页拉品名 + 分批拉颜色（数千行），而开单/登记页每次打开选择器都调；
+ * 60s 内同参数直接复用（key 含搜索词与模式），建档/改色后最多延迟 1 分钟可见 */
+const OPT_TTL = 60 * 1000
+const OPT_CACHE_MAX = 200
+const _optCache = new Map()
+async function withOptCache(key, fn) {
+	const hit = _optCache.get(key)
+	if (hit && Date.now() - hit.at < OPT_TTL) return hit.data
+	const data = await fn()
+	if (_optCache.size >= OPT_CACHE_MAX) {
+		const oldest = _optCache.keys().next().value
+		if (oldest) _optCache.delete(oldest)
+	}
+	_optCache.set(key, { at: Date.now(), data })
+	return data
+}
+
+/* ── 选择器数据构建（listOptions 的实际取数逻辑，独立出来便于缓存包装）──
+ * 模式 1：仅品名（无 keyword 且无 withColors），向后兼容
+ * 模式 2/3：分页拉全品名（含 color_ids）+ 分批 in 拉颜色名称，组装品名树 */
+async function buildOptions(q, withColors) {
+	const cmd = uniCloud.database().command
+	if (!q && !withColors) {
+		const LIMIT = 1000
+		const list = []
+		let offset = 0
+		for (;;) {
+			const res = await colFab().orderBy('sort', 'asc').field({ name: true }).skip(offset).limit(LIMIT).get()
+			list.push(...res.data)
+			if (res.data.length < LIMIT) break
+			offset += LIMIT
+		}
+		return { list: list.map((f) => ({ id: f._id, name: f.name || '' })) }
+	}
+
+	const FAB_BATCH = 1000
+	const fabrics = []
+	let offset = 0
+	for (;;) {
+		const fabRes = await colFab().orderBy('sort', 'asc').field({ name: true, color_ids: true }).skip(offset).limit(FAB_BATCH).get()
+		fabrics.push(...fabRes.data)
+		if (fabRes.data.length < FAB_BATCH) break
+		offset += FAB_BATCH
+	}
+	const colorIds = [...new Set(fabrics.reduce((s, f) => s.concat(f.color_ids || []), []))]
+	const colorById = {}
+	const COLOR_BATCH = 500
+	const chunks = []
+	for (let i = 0; i < colorIds.length; i += COLOR_BATCH) {
+		chunks.push(
+			colColor().where({ _id: cmd.in(colorIds.slice(i, i + COLOR_BATCH)) }).field({ name: true }).limit(COLOR_BATCH).get()
+		)
+	}
+	const results = await Promise.all(chunks)
+	results.forEach((res) => res.data.forEach((c) => { colorById[c._id] = c }))
+	let list = fabrics.map((f) => ({
+		id: f._id,
+		name: f.name || '',
+		colors: (f.color_ids || []).map((id) => colorById[id]).filter(Boolean).map((c) => ({ id: c._id, name: c.name || '' })),
+	}))
+	if (q) {
+		list = list.filter((f) => f.name.includes(q) || f.colors.some((c) => c.name.includes(q)))
+	}
+	return { list }
+}
 
 /* ═══════════ 权限模型（产品档案，与 customer-manage 同构） ═══════════
  * 管理员(admin)     ：增/改/删 全部操作
@@ -98,55 +158,8 @@ module.exports = {
 	async listOptions(params) {
 		const { keyword = '', withColors = false } = params || {}
 		const q = String(keyword).trim()
-		const cmd = uniCloud.database().command
-
-		// 模式 1：仅品名（无 keyword 且无 withColors），向后兼容
-		if (!q && !withColors) {
-			const LIMIT = 1000
-			const list = []
-			let offset = 0
-			for (;;) {
-				const res = await colFab().orderBy('sort', 'asc').field({ name: true }).skip(offset).limit(LIMIT).get()
-				list.push(...res.data)
-				if (res.data.length < LIMIT) break
-				offset += LIMIT
-			}
-			return ok({ list: list.map((f) => ({ id: f._id, name: f.name || '' })) })
-		}
-
-		// 模式 2/3：分页拉全品名（含 color_ids 引用）
-		const FAB_BATCH = 1000
-		const fabrics = []
-		let offset = 0
-		for (;;) {
-			const fabRes = await colFab().orderBy('sort', 'asc').field({ name: true, color_ids: true }).skip(offset).limit(FAB_BATCH).get()
-			fabrics.push(...fabRes.data)
-			if (fabRes.data.length < FAB_BATCH) break
-			offset += FAB_BATCH
-		}
-		// 汇总引用颜色 id，并发分批 in 拉取名称（500/批）
-		const colorIds = [...new Set(fabrics.reduce((s, f) => s.concat(f.color_ids || []), []))]
-		const colorById = {}
-		const COLOR_BATCH = 500
-		const chunks = []
-		for (let i = 0; i < colorIds.length; i += COLOR_BATCH) {
-			chunks.push(
-				colColor().where({ _id: cmd.in(colorIds.slice(i, i + COLOR_BATCH)) }).field({ name: true }).limit(COLOR_BATCH).get()
-			)
-		}
-		const results = await Promise.all(chunks)
-		results.forEach((res) => res.data.forEach((c) => { colorById[c._id] = c }))
-		// 组装品名树（颜色行序按 color_ids 顺序）
-		let list = fabrics.map((f) => ({
-			id: f._id,
-			name: f.name || '',
-			colors: (f.color_ids || []).map((id) => colorById[id]).filter(Boolean).map((c) => ({ id: c._id, name: c.name || '' })),
-		}))
-		// 模式 2 才过滤；模式 3 返回全量
-		if (q) {
-			list = list.filter((f) => f.name.includes(q) || f.colors.some((c) => c.name.includes(q)))
-		}
-		return ok({ list })
+		/* 同参数 60s 复用：选择器每打开一次都是「全表品名 + 分批颜色」的大查询 */
+		return ok(await withOptCache(`opt|${q}|${withColors ? 1 : 0}`, () => buildOptions(q, withColors)))
 	},
 
 	/* ── 接口：某品名下的颜色（选择器/颜色管理用：轻量、免登录校验）
@@ -160,12 +173,15 @@ module.exports = {
 		if (!ids.length) return ok({ list: [], name: fab.data[0].name || '' })
 		const cmd = uniCloud.database().command
 		// limit(1000)：云函数端 get 默认上限 100 条，单品名颜色超 100 会被静默截断（「颜色不全」根因）
-		const res = await colColor().where({ _id: cmd.in(ids) }).field({ name: true }).limit(1000).get()
+		const res = await colColor().where({ _id: cmd.in(ids) }).field({ name: true, color_code: true }).limit(1000).get()
 		const byId = {}
-		res.data.forEach((c) => { byId[c._id] = c.name || '' })
+		res.data.forEach((c) => { byId[c._id] = c })
 		return ok({
 			name: fab.data[0].name || '',
-			list: ids.filter((i) => byId[i]).map((i) => ({ id: i, name: byId[i] })),
+			code: fab.data[0].code || '',      // 产品编号
+			width: fab.data[0].width || '',    // 门幅
+			weight: fab.data[0].weight || '',  // 克重
+			list: ids.filter((i) => byId[i]).map((i) => ({ id: i, name: byId[i].name || '', color_code: (byId[i].color_code || '').trim() })),
 		})
 	},
 
@@ -303,6 +319,80 @@ module.exports = {
 		if (stillUsed.total > 0) return ok({ id, unlinked: true })
 		await colColor().doc(id).remove()
 		return ok({ id })
+	},
+
+	/* ── 接口：批量更新颜色编号（color_code 为全局字典字段，改一个编号影响所有引用它的品名）
+	 * items: [{ id, color_code }]；空串表示清除编号（该色在"按编号排"中垫底） ── */
+	async updateColorCodes(params) {
+		const denied = await checkEditor(this)
+		if (denied) return denied
+		const { items } = params || {}
+		if (!Array.isArray(items) || !items.length) return fail('缺少颜色编号列表')
+		if (items.length > 200) return fail('单次最多更新 200 个编号')
+		const now = Date.now()
+		// 逐条更新（批量 updateById 在 uniCloud clientDB 之外无原子批量，量级 ≤200 可接受）
+		for (const it of items) {
+			if (!it || !it.id) return fail('缺少颜色id')
+			await colColor().doc(it.id).update({
+				color_code: String(it.color_code || '').trim(),
+				update_date: now,
+			})
+		}
+		return ok({ count: items.length })
+	},
+
+	/* ── 接口：按颜色编号一键排序品名下的颜色（检查/营业员权限）
+	 * color_code 自然序（'C2' < 'C10'，数字段按数值比较）；无编号的颜色排末尾、按名称序；
+	 * 兜底：完全同键的保持原顺序（稳定排序）。返回排好序的颜色数组供页面直接更新 ── */
+	async sortColorsByCode(params) {
+		const denied = await checkEditor(this)
+		if (denied) return denied
+		const { fabricId } = params || {}
+		if (!fabricId) return fail('缺少品名id')
+		const fab = await colFab().doc(fabricId).get()
+		if (!fab.data.length) return fail('品名不存在')
+		const ids = fab.data[0].color_ids || []
+		// 拉取颜色编号（≤1000，单品名颜色有限足够）
+		const byId = {}
+		if (ids.length) {
+			const cmd = uniCloud.database().command
+			const res = await colColor()
+				.where({ _id: cmd.in(ids) })
+				.field({ name: true, color_code: true })
+				.limit(1000)
+				.get()
+			res.data.forEach((c) => { byId[c._id] = c })
+		}
+		/* 自然排序比较：数字段按数值比，非数字段按字符串比 */
+		const naturalCompare = (x, y) => {
+			const xa = String(x || '').match(/\d+|\D+/g) || []
+			const ya = String(y || '').match(/\d+|\D+/g) || []
+			for (let i = 0; i < Math.max(xa.length, ya.length); i++) {
+				const a = xa[i], b = ya[i]
+				if (a === undefined) return -1
+				if (b === undefined) return 1
+				if (/^\d+$/.test(a) && /^\d+$/.test(b)) {
+					const d = Number(a) - Number(b)
+					if (d) return d
+				} else if (a !== b) {
+					return a < b ? -1 : 1
+				}
+			}
+			return 0
+		}
+		const sorted = [...ids].sort((x, y) => {
+			const a = byId[x] || {}
+			const b = byId[y] || {}
+			const ka = a.color_code || ''
+			const kb = b.color_code || ''
+			if (!ka && kb) return 1   // 无编号排末尾
+			if (ka && !kb) return -1
+			const d = naturalCompare(ka || a.name || '', kb || b.name || '')
+			if (d) return d
+			return ids.indexOf(x) - ids.indexOf(y) // 同键保持原顺序
+		})
+		await colFab().doc(fabricId).update({ color_ids: sorted, update_date: Date.now() })
+		return ok({ colors: sorted.map((id) => ({ id, name: (byId[id] && byId[id].name) || '' })) })
 	},
 
 	/* ── 接口：调整品名下颜色顺序（仅重排 color_ids，不增删、不改色）

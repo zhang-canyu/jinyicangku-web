@@ -1,5 +1,9 @@
 'use strict'
 
+/* 登录校验（全员可读）：库存数据仅对已登录且账号启用的用户开放 */
+const { checkLogin, ok, fail } = require('auth-common')
+const { fetchAll } = require('db-common')
+
 /* 惰性获取集合引用 */
 let _fabric = null
 let _color = null
@@ -34,13 +38,12 @@ function withZone(code, zoneByCode) {
 	return zone ? `${zone}${code}` : code
 }
 
-/* ── 统一返回结构：{ code, message, data }，与现有前端封装一致 ── */
-function ok(data) {
-	return { code: 0, message: 'ok', data }
-}
-function fail(message, code = -1) {
-	return { code, message }
-}
+/* ── 在库细码查询实例缓存（30s）──
+ * 出库登记页每选一次「品名+颜色」就拉一次全量在库卷（分页 fetchAll），
+ * 同一组合 30s 内复用；配货/取消后会改库存，故 TTL 取短（比统计类更保守） */
+const ROLLS_TTL = 30 * 1000
+const _rollsCache = new Map()
+const ROLLS_CACHE_MAX = 200
 
 /* 查询所有被开剪（打样取样 / 大货配货开剪）过的细码卷 id 集合
  * （order_item.sample_cuts.roll_id 与 order_item.cuts.roll_id）
@@ -83,28 +86,7 @@ async function fetchCutRollIds() {
 	return ids
 }
 
-/* 分页拉取集合下全部匹配记录：云函数单次 get 默认只返回 100 条（上限 1000），
- * 库存卷、色卡、品名等数据量可超百，不分页会静默截断、库存树与余量失真。
- * 每页 500 条循环拼全（页大往返少，页小内存省，500 为折中）；orders 形如
- * [['sort','asc'],['_id','asc']]，跨页排序稳定防漏重 */
-async function fetchAll(col, where, fields = [], orders = []) {
-	const out = []
-	const pageSize = 500
-	for (let offset = 0; ; offset += pageSize) {
-		let q = col.where(where)
-		orders.forEach(([key, dir]) => {
-			q = q.orderBy(key, dir)
-		})
-		q = q.skip(offset).limit(pageSize)
-		if (fields.length) {
-			q = q.field(fields.reduce((o, k) => ((o[k] = true), o), {}))
-		}
-		const res = await q.get()
-		out.push(...res.data)
-		if (res.data.length < pageSize) break
-	}
-	return out
-}
+/* 分页拉全走 db-common 统一实现（fetchAll） */
 
 /* 细码按批号 → 库位 分组，返回 BatchEntry[]（库位自动补全区位） */
 function groupRolls(rolls, zoneByCode, cutIds) {
@@ -130,6 +112,8 @@ function groupRolls(rolls, zoneByCode, cutIds) {
 module.exports = {
 	/* ── 接口：库存总览（品名 → 颜色 → 批号 → 库位 → 细码 树） ── */
 	async list() {
+		const denied = await checkLogin(this)
+		if (denied) return denied
 		/* 阶段1（四路并行，互不依赖）：
 		 * 库位/区位字典、品名、开剪卷 id（扫 order_item，最慢的一步提前并行，
 		 * 总耗时从「6 步串行相加」降为「max(阶段1) + max(阶段2)」） */
@@ -186,12 +170,19 @@ module.exports = {
 		return ok({ list })
 	},
 
-	/* ── 接口：按品名+颜色查在库库存细码（出库登记用，免登录校验） ── */
+	/* ── 接口：按品名+颜色查在库库存细码（出库登记用；同样要求登录，
+	 *    历史版本为省一次 user 查询而免登录，现统一收敛） ── */
 	async getStockRolls(params) {
+		const denied = await checkLogin(this)
+		if (denied) return denied
 		const { name = '', color = '' } = params || {}
 		const n = String(name).trim()
 		const c = String(color).trim()
 		if (!n || !c) return ok({ list: [] })
+		/* 同「品名+颜色」30s 内复用，避免连续选行/回退重进时重复全量拉卷 */
+		const cacheKey = `${n}\u0001${c}`
+		const hit = _rollsCache.get(cacheKey)
+		if (hit && Date.now() - hit.at < ROLLS_TTL) return ok(hit.data)
 		const fabRes = await colFabric().where({ name: n }).limit(1).get()
 		if (!fabRes.data.length) return ok({ list: [] })
 		const colorIds = fabRes.data[0].color_ids || []
@@ -206,7 +197,7 @@ module.exports = {
 			[['location', 'asc'], ['_id', 'asc']]
 		)
 		const cutIds = await fetchCutRollIds()
-		return ok({
+		const data = {
 			list: rolls.map((r) => ({
 				id: r._id,
 				length: Number(r.length),
@@ -214,6 +205,12 @@ module.exports = {
 				batchNo: r.batch_no || '',
 				cut: cutIds.has(r._id),
 			})),
-		})
+		}
+		if (_rollsCache.size >= ROLLS_CACHE_MAX) {
+			const oldest = _rollsCache.keys().next().value
+			if (oldest) _rollsCache.delete(oldest)
+		}
+		_rollsCache.set(cacheKey, { at: Date.now(), data })
+		return ok(data)
 	},
 }

@@ -9,6 +9,13 @@ function col() {
 
 /* ── 统一返回结构 / 鉴权：抽到 common/auth-common 公共模块 ── */
 const { ok, fail, checkLogin, checkStaff } = require('auth-common')
+const { genSerialNo } = require('datetime-common')
+/* ── 首页统计口径：抽到 common/stats-common（与出库侧/首页聚合共用一份实现） ── */
+const { inboundTodayStats } = require('stats-common')
+
+/* 统计结果实例缓存：60s，避免首页反复进入重复聚合 */
+const STATS_TTL = 60 * 1000
+const _statsCache = new Map()
 
 /* 数据库行 → 前端视图模型（对齐 StockOrder） */
 function toView(row) {
@@ -32,18 +39,10 @@ function toView(row) {
 }
 
 
-/* 生成入库单号：RK + yyyyMMdd + 3 位序号
- * 云函数运行环境默认 UTC+0，这里按东八区（UTC+8）生成日期，避免凌晨创建的
+/* 生成入库单号：RK + 年月日 + 2 位序号（genSerialNo 统一实现，东八区口径）
+ * 云函数运行环境默认 UTC+0，统一工具按东八区生成日期，避免凌晨创建的
  * 单号/日期与前端本地日期错位，导致列表按「今天」筛选查不到 */
-async function nextNo() {
-	const now = new Date(Date.now() + 8 * 3600 * 1000)
-	const p = (x) => String(x).padStart(2, '0')
-	const prefix = `RK${String(now.getUTCFullYear()).slice(-2)}${p(now.getUTCMonth() + 1)}${p(now.getUTCDate())}`
-	const res = await col().where({ no: new RegExp(`^${prefix}`) }).orderBy('no', 'desc').limit(1).get()
-	const last = res.data[0] && res.data[0].no || ''
-	const seq = last ? parseInt(last.slice(-2), 10) + 1 : 1
-	return `${prefix}${String(seq).padStart(2, '0')}`
-}
+const nextNo = () => genSerialNo(col(), 'no', 'RK', 2)
 
 /* 事务内单条读取：统一兼容返回对象/数组，文档不存在返回 null */
 async function tDocGet(t, coll, id) {
@@ -212,12 +211,20 @@ module.exports = {
 		}
 		// 列表页不需要 rolls（细码）大字段，排除以减小传输；详情走 get 接口完整返回
 		// total 返回当前筛选条件下的单数总量，供列表分页与首页统计对账
+		/* count 仅首页执行：翻页用「本页是否满页」判断 hasMore，省一次全条件计数 */
+		const isFirstPage = p === 1
 		const [res, cnt] = await Promise.all([
 			col().where(where).orderBy('create_date', 'desc').field({ rolls: false }).skip((p - 1) * ps).limit(ps).get(),
-			col().where(where).count(),
+			isFirstPage ? col().where(where).count() : Promise.resolve(null),
 		])
-		const total = cnt.total || 0
-		return ok({ list: res.data.map((r) => toView(r)), total, page: p, pageSize: ps, hasMore: p * ps < total })
+		const total = isFirstPage ? cnt.total || 0 : undefined
+		return ok({
+			list: res.data.map((r) => toView(r)),
+			total,
+			page: p,
+			pageSize: ps,
+			hasMore: isFirstPage ? p * ps < (total || 0) : res.data.length >= ps,
+		})
 	},
 
 	/* ── 接口：首页统计（今日到货/退货条数、待入库确认单数）——全体登录用户可见
@@ -227,40 +234,12 @@ module.exports = {
 	async stats() {
 		const denied = await checkLogin(this)
 		if (denied) return denied
-		const db = uniCloud.database()
-		const cmd = db.command
-		const $ = db.command.aggregate
-		// 云函数默认 UTC+0，按东八区计算「今天」日期，与列表页日期筛选（date 登记日期）口径一致
-		const now = new Date(Date.now() + 8 * 3600 * 1000)
-		const p = (x) => String(x).padStart(2, '0')
-		const today = `${now.getUTCFullYear()}-${p(now.getUTCMonth() + 1)}-${p(now.getUTCDate())}`
-		const [todayRes, pendingRes] = await Promise.all([
-			col().aggregate()
-				// 与入库列表页「到货 + 已入库 + 今天」口径完全一致：
-				// 按登记日期（date）归日；状态兼容历史两态数据（已完成 → 已入库）
-				.match({
-					status: cmd.in(['已入库', '已完成']),
-					date: today,
-				})
-				.group({ _id: '$kind', count: $.sum('$count') })
-				.end(),
-			// 待入库确认单数：与列表页「待入库」筛选口径一致，兼容历史待确认数据
-			col().where({ status: cmd.in(['待入库', '待确认']) }).count(),
-		])
-		// 按入库类型分组：arrival=到货，return=退货（历史数据缺 kind 兜底到货）
-		let todayArrival = 0
-		let todayReturn = 0
-		todayRes.data.forEach((r) => {
-			if (r._id === 'return') todayReturn = r.count || 0
-			else todayArrival = r.count || 0
-		})
-		return ok({
-			todayArrival,
-			todayReturn,
-			todayBills: todayArrival + todayReturn,
-			todayCount: todayArrival + todayReturn,
-			pendingBills: pendingRes.total || 0,
-		})
+		/* 60s 实例缓存：首页每次进入/下拉都会调，统计口径1分钟内稳定（最多延迟1分钟可见） */
+		const hit = _statsCache.get('in')
+		if (hit && Date.now() - hit.at < STATS_TTL) return ok(hit.data)
+		const data = await inboundTodayStats()
+		_statsCache.set('in', { at: Date.now(), data })
+		return ok(data)
 	},
 
 	/* ── 接口：入库单详情（只读，登录用户可见；编辑/确认仍限仓管级） ── */

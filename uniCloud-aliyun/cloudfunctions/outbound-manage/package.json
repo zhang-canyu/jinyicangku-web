@@ -6,7 +6,9 @@
   "dependencies": {
     "auth-common": "file:../common/auth-common",
     "notify-common": "file:../common/notify-common",
+    "stats-common": "file:../common/stats-common",
     "uni-config-center": "file:../common/uni-config-center",
-    "uni-id-common": "file:../common/uni-id-common"
+    "uni-id-common": "file:../common/uni-id-common",
+    "datetime-common": "file:../common/datetime-common"
   }
 }

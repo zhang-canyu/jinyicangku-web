@@ -21,10 +21,11 @@ function isEmailBound (userRecord) {
   return !!(userRecord.email && userRecord.email_confirmed)
 }
 function isWeixinBound (userRecord) {
-  return !!(
-    userRecord.wx_unionid ||
-    Object.keys(userRecord.wx_openid || {}).length
-  )
+  /* 项目级修补（升级 uni-id-pages 插件时注意保留）：
+   * 仅识别小程序端绑定（wx_openid.mp），与快捷登录反查口径一致；
+   * 原实现“unionid 或任意端 openid”会把历史残留数据误报为已绑定，
+   * 导致设置页显示已绑定、一键登录却反查不到（登录失败） */
+  return !!(userRecord.wx_openid && userRecord.wx_openid.mp)
 }
 function isQQBound (userRecord) {
   return !!(

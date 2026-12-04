@@ -29,6 +29,9 @@ const normalizeRole = (role) => (role === 'sales' ? 'salesperson' : role)
 const validRole = (role) => ROLE_KEYS.includes(role)
 
 /* 标准化输出：对齐前端 AppUser 结构 */
+/* 微信绑定判定与快捷登录反查同口径：仅认小程序端 wx_openid.mp，
+ * 避免历史残留键（unionid/其他端）误报已绑定 */
+const isWxBound = (row) => Boolean(row.wx_openid && row.wx_openid.mp)
 const toView = (row) => {
 	const role = Array.isArray(row.role) ? row.role[0] : row.role
 	return {
@@ -40,6 +43,7 @@ const toView = (row) => {
 		status: row.status === 1 ? 'inactive' : 'active',
 		lastLogin: fmtDate(row.last_login_date),
 		remark: row.comment || '',
+		wxBound: isWxBound(row),
 	}
 }
 
@@ -78,15 +82,17 @@ async function list(event) {
 		const reg = new RegExp(keyword)
 		where = db.command.or([{ nickname: reg }, { username: reg }, { mobile: reg }])
 	}
-	const countRes = await userCol.where(where).count()
+	/* count 只在首页执行：翻页时前端已有总数，省一次计数 */
+	const isFirstPage = page === 1
+	const countRes = isFirstPage ? await userCol.where(where).count() : null
 	const res = await userCol
 		.where(where)
-		.field({ _id: true, username: true, nickname: true, mobile: true, role: true, status: true, register_date: true, last_login_date: true, comment: true })
+		.field({ _id: true, username: true, nickname: true, mobile: true, role: true, status: true, register_date: true, last_login_date: true, comment: true, wx_openid: true })
 		.orderBy('register_date', 'desc')
 		.skip((page - 1) * pageSize)
 		.limit(pageSize)
 		.get()
-	return ok({ list: res.data.map(toView), total: countRes.total })
+	return ok({ list: res.data.map(toView), total: countRes ? countRes.total : undefined })
 }
 
 /* 用户详情 */
@@ -95,7 +101,7 @@ async function get(event) {
 	if (!id) return fail('缺少用户id')
 	const res = await userCol
 		.doc(id)
-		.field({ _id: true, username: true, nickname: true, mobile: true, role: true, status: true, register_date: true, last_login_date: true, comment: true })
+		.field({ _id: true, username: true, nickname: true, mobile: true, role: true, status: true, register_date: true, last_login_date: true, comment: true, wx_openid: true })
 		.get()
 	if (!res.data.length) return fail('用户不存在')
 	return ok(toView(res.data[0]))
@@ -276,9 +282,100 @@ async function clearData(event) {
 	return ok(result)
 }
 
+/* ── 管理员解绑用户微信：员工换微信号后的唯一重绑通道 ──
+ * 清除 wx_openid / wx_unionid / third_party（微信会话缓存），
+ * 解绑后该微信立即无法一键登录，用户可在设置页绑定新微信；
+ * 已签发 token 不撤销（账号仍可正常使用），停用账号可即时断权 */
+async function unbindWeixin(event, context) {
+	const { id } = event
+	if (!id) return fail('缺少用户id')
+	const res = await userCol.doc(id).get()
+	if (!res.data.length) return fail('用户不存在')
+	const user = res.data[0]
+	if (!isWxBound(user) && !user.wx_unionid) return fail('该用户未绑定微信')
+	await userCol.doc(id).update({
+		wx_openid: db.command.remove(),
+		wx_unionid: db.command.remove(),
+		third_party: db.command.remove(),
+	})
+	/* 操作留痕：谁在何时解绑了谁（查账用，前端不展示） */
+	let operator = ''
+	try {
+		const UniID = require('uni-id-common')
+		const uniID = UniID.createInstance({ context })
+		const token = await uniID.checkToken(event.uniIdToken)
+		operator = (token && token.uid) || ''
+	} catch (e) {}
+	try {
+		await db.collection('admin_logs').add({
+			action: 'unbind_weixin',
+			operator_id: operator,
+			target_id: id,
+			target_name: user.nickname || user.username || '',
+			created_at: Date.now(),
+		})
+	} catch (e) {}
+	return ok({ id })
+}
+
+/* ── 微信快捷登录：绑定过微信的员工凭 openid 直接登录（不自动注册、不发新账号）──
+ * 流程：小程序 uni.login 的 code → jscode2session 换 openid → 反查已绑定账号 → 签发 token
+ * 与 uni-id-co.loginByWeixin 的区别：找不到绑定账号时明确拒绝，绝不静默注册；
+ * openid 存储结构与 uni-id-co.bindWeixin 一致（wx_openid.mp，兼容历史 mp_{appId} 键） */
+async function weixinLogin(event, context) {
+	const code = String(event.code || '').trim()
+	if (!code) return fail('缺少登录凭证')
+	const wxCfg = uniIDConfig && uniIDConfig['mp-weixin'] && uniIDConfig['mp-weixin'].oauth && uniIDConfig['mp-weixin'].oauth.weixin
+	if (!wxCfg || !wxCfg.appid || !wxCfg.appsecret) return fail('微信登录未配置')
+	let body = null
+	try {
+		const wxRes = await uniCloud.httpclient.request('https://api.weixin.qq.com/sns/jscode2session', {
+			method: 'GET',
+			dataType: 'json',
+			timeout: 8000,
+			data: { appid: wxCfg.appid, secret: wxCfg.appsecret, js_code: code, grant_type: 'authorization_code' },
+		})
+		body = wxRes && wxRes.data
+	} catch (e) {
+		return fail('微信服务连接失败，请稍后重试')
+	}
+	if (!body || !body.openid) {
+		/* 40163 code 已被使用 / 40029 无效 code 等均归为凭证问题 */
+		return fail('微信登录失败，请重试或使用账号密码登录')
+	}
+	const openid = String(body.openid)
+	const clientInfo = typeof context.getClientInfo === 'function' ? context.getClientInfo() : context.CLIENTINFO || {}
+	const where = clientInfo && clientInfo.appId
+		? db.command.or([{ 'wx_openid.mp': openid }, { ['wx_openid.mp_' + clientInfo.appId]: openid }])
+		: { 'wx_openid.mp': openid }
+	const res = await userCol.where(where).limit(1).get()
+	if (!res.data.length) {
+		return fail('该微信未绑定账号，请先用账号密码登录，在「设置-绑定微信」完成绑定后再使用')
+	}
+	const user = res.data[0]
+	if (user.status === 1) return fail('账号已停用，请联系管理员')
+	const roles = Array.isArray(user.role) ? user.role : user.role ? [user.role] : []
+	if (!roles.length) return fail('账号未分配角色，请联系管理员')
+	/* 签发 token：与密码登录同源（uni-id-common），有效期取 uni-id 配置 mp-weixin 段（30 天） */	const UniID = require('uni-id-common')
+	const uniID = UniID.createInstance({ context })
+	const created = await uniID.createToken({ uid: user._id })
+	if (!created || !created.token) return fail('登录凭证签发失败，请重试')
+	await userCol.doc(user._id).update({ last_login_date: Date.now() })
+	return ok({
+		token: created.token,
+		tokenExpired: created.tokenExpired,
+		uid: user._id,
+		username: user.username || '',
+		nickname: user.nickname || '',
+		role: roles[0],
+	})
+}
+
 exports.main = async (event, context) => {
 	const { action } = event
 	if (!action) return fail('缺少action')
+	/* 微信快捷登录：登录动作本身处于未登录态，必须先于 checkAdmin 处理 */
+	if (action === 'weixinLogin') return weixinLogin(event, context)
 	const denied = await checkAdmin(event, context)
 	if (denied) return denied
 	switch (action) {
@@ -292,6 +389,8 @@ exports.main = async (event, context) => {
 			return update(event, context)
 		case 'resetPwd':
 			return resetPwd(event)
+		case 'unbindWeixin':
+			return unbindWeixin(event, context)
 		case 'remove':
 			return remove(event, context)
 		case 'clear':
