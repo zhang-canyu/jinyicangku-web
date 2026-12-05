@@ -12,7 +12,8 @@
 		<!-- #endif -->
 		<view class="navbar" :class="{'navbar-mini':!matchLeftWindow,'popup-menu':popupMenuOpened}">
 			<view class="navbar-left">
-				<view class="logo pointer" @click="linkTo">
+				<!-- 宽屏时侧栏已有品牌区，顶栏 Logo 仅在窄屏（无侧栏）显示 -->
+				<view v-if="!matchLeftWindow" class="logo pointer" @click="linkTo">
 					<image class="logo-image" :src="logo" mode="heightFix"></image>
 					<text class="logo-text">{{appName}}</text>
 				</view>
@@ -22,6 +23,12 @@
 				<text class="title-text">{{navigationBarTitleText}}</text>
 			</view>
 			<view class="navbar-right pointer">
+				<!-- 待确认订单提醒：当天待确认单数角标（每 60s 静默刷新），点击跳出库订单页 -->
+				<view v-if="pendingOrderCount > 0" @click="goOrderList"
+					class="pending-todo pointer navbar-right-item-gap">
+					<uni-icons type="help-filled" size="24" color="#e6a23c"></uni-icons>
+					<uni-badge class="debug-badge" :text="pendingOrderCount" type="warning"></uni-badge>
+				</view>
 				<!-- #ifdef H5 -->
 				<view v-if="logs.length" @click="showErrorLogs" class="menu-item debug pointer navbar-right-item-gap">
 					<svg class="svg-icon">
@@ -30,13 +37,6 @@
 					<uni-badge class="debug-badge" :text="logs.length" type="error"></uni-badge>
 				</view>
 				<!-- #endif -->
-
-				<picker class="navbar-right-item-gap" mode="selector" :range="themes" range-key="text" :value="themeIndex" @change="changeTheme">
-					<uni-icons type="color-filled" size="24" color="#999" />
-				</picker>
-				<picker class="navbar-right-item-gap" mode="selector" :range="langs" range-key="text" @change="changeLanguage" :value="langIndex">
-					<view class="admin-icons-lang" />
-				</picker>
 
 				<view class="" style="position: relative;">
 					<view v-show="userInfo.nickname || userInfo.username || userInfo.mobile || userInfo.email" class="navbar-user" @click="togglePopupMenu">
@@ -75,12 +75,13 @@
 
 <script>
 	import {
-		mapState,
-		mapMutations
+		mapState
 	} from 'vuex'
 
 	import errorLog from '@/windows/components/error-log.vue'
 	import config from '@/admin.config.js'
+	/* 出库云对象：顶栏拉当天待确认订单数（customUI 静默失败不打断顶栏） */
+	const outboundCo = uniCloud.importObject('outbound-manage', { customUI: true })
 
 	export default {
 		components: {
@@ -102,7 +103,7 @@
 				...config.navBar,
 				popupMenuOpened: false,
 				mpCapsule: 0,
-				langIndex:0
+				pendingOrderCount: 0
 			}
 		},
 		computed: {
@@ -110,13 +111,6 @@
 			...mapState('error', ['logs']),
 			userInfo () {
 				return this.$uniIdPagesStore.store.userInfo
-			},
-			themeIndex () {
-				let i = 0
-				this.themes.forEach((theme,index) => {
-					if(theme.value === this.theme) i = index
-				})
-				return i
 			}
 		},
 		mounted() {
@@ -125,18 +119,32 @@
 			this.mpCapsule = menuButtonInfo.width
 			// #endif
 
-			// #ifdef H5
-			let locale = uni.getLocale();
-			this.$nextTick(() => {
-				let index = this.langs.findIndex((item) => {
-					return item.lang === locale;
-				});
-				this.changeLanguage(index)
-			})
-			// #endif
+			// 顶栏常驻：立即拉一次待确认订单数，此后每 60s 静默刷新
+			this.loadPendingOrders()
+			this._pendingTimer = setInterval(() => this.loadPendingOrders(), 60000)
+		},
+		destroyed() {
+			if (this._pendingTimer) clearInterval(this._pendingTimer)
 		},
 		methods: {
-			...mapMutations('app',['SET_THEME']),
+			/* 当天待确认订单数：pageSize=1 只为拿 total（云端已返回筛选总数），失败静默保持上次值 */
+			async loadPendingOrders() {
+				try {
+					const today = new Date()
+					const p = (x) => String(x).padStart(2, '0')
+					const dateStr = `${today.getFullYear()}-${p(today.getMonth() + 1)}-${p(today.getDate())}`
+					const res = await outboundCo.list({ page: 1, pageSize: 1, status: '待确认', startDate: dateStr, endDate: dateStr })
+					if (res && res.code === 0) {
+						this.pendingOrderCount = (res.data && res.data.total) || 0
+					}
+				} catch (e) {
+					// 顶栏提醒静默失败（未登录/token 失效等），不打断页面
+				}
+			},
+			/* 点击提醒跳出库订单页（状态=待确认 需在列表页手动筛选） */
+			goOrderList() {
+				uni.navigateTo({ url: '/pages/order/list' })
+			},
 			showErrorLogs() {
 				if (this.popupMenuOpened) {
 					this.popupMenuOpened = false
@@ -171,32 +179,10 @@
 					}
 				})
 			},
-			changeLanguage(e) {
-				let index = typeof e === 'object' ? e.detail.value : e
-				if (!index || index < 0) index = 0;
-				const lang = this.langs[index].lang || 'zh-Hans'
-				const platform = uni.getSystemInfoSync().platform
-				if (platform === 'android') {
-					uni.showToast({
-						icon: 'error',
-						title: '暂不支持',
-						duration: 2000
-					})
-					return
-				}
-				this.$i18n.locale = lang
-				this.langIndex = index;
-				uni.setLocale(lang)
-			},
 			linkTo() {
 				uni.reLaunch({
 					url: '/'
 				})
-			},
-			changeTheme(e) {
-				const index = typeof e === 'object' ? e.detail.value : e
-				const theme = this.themes[index].value || 'default'
-				if(this.theme !== theme) this.SET_THEME(theme)
 			}
 		}
 	}
@@ -309,6 +295,12 @@
 		position: relative;
 	}
 
+	/* 待确认订单提醒：与错误日志同款角标定位（badge 绝对定位在图标右上角） */
+	.pending-todo {
+		display: inline-block;
+		position: relative;
+	}
+
 	.debug-badge {
 		position: absolute;
 		top: 5px;
@@ -392,6 +384,7 @@
 	// .navbar-mini .navbar-menu .username
 	.navbar-mini .logo,
 	.navbar-mini .debug,
+	.navbar-mini .pending-todo,
 	.navbar-menu {
 		display: none;
 	}

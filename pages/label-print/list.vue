@@ -1,9 +1,5 @@
 <template>
 	<view class="page" @click="closeDropdown">
-		<view class="uni-header">
-			<uni-stat-breadcrumb class="uni-stat-breadcrumb-on-phone" :hide-last="true" />
-		</view>
-
 		<view class="page-container">
 			<view class="page-header">
 				<view class="page-desc">
@@ -14,6 +10,7 @@
 					<text v-else>未选择品名</text>
 				</view>
 				<view class="page-header-ops">
+					<button class="btn-plain" @click="goFabricSetting">产品设置</button>
 					<button class="btn-plain" @click="resetSelection">清空选择</button>
 					<button class="btn-primary" @click="doPrint">
 						<text class="btn-primary-icon">🖨</text>
@@ -249,6 +246,48 @@
 		</view>
 	</view>
 
+	<!-- 编辑品名弹窗（与面料管理页同款：品名 + 产品编号 / 门幅 / 克重）
+	 * 就地编辑当前选中品名，保存走 fabric-manage.updateFabric，成功后刷新本页品名数据 -->
+	<uni-popup ref="fabEditPopup" type="center" :mask-click="false">
+		<view class="edit-card">
+			<view class="edit-title">编辑品名</view>
+			<view class="edit-sub">规格字段用于打印标签自动带出，可留空</view>
+			<view class="edit-fields">
+				<view class="edit-field">
+					<text class="edit-field-label">品名</text>
+					<input class="edit-input edit-input-inline" type="text" v-model="fabEditValue"
+						placeholder="如：全棉四面弹" :focus="fabEditFocus" @confirm="submitFabEdit" />
+				</view>
+				<view class="edit-field">
+					<text class="edit-field-label">产品编号</text>
+					<input class="edit-input edit-input-inline" type="text" v-model="fabEditCode"
+						placeholder="如：A-102" />
+				</view>
+				<view class="edit-field">
+					<text class="edit-field-label">门幅</text>
+					<view class="edit-input-wrap">
+						<input class="edit-input edit-input-inline" type="text" v-model="fabEditWidth"
+							placeholder="155" />
+						<text v-if="showSpecUnit(fabEditWidth)" class="edit-unit">cm</text>
+					</view>
+				</view>
+				<view class="edit-field">
+					<text class="edit-field-label">克重</text>
+					<view class="edit-input-wrap">
+						<input class="edit-input edit-input-inline" type="text" v-model="fabEditWeight"
+							placeholder="180" />
+						<text v-if="showSpecUnit(fabEditWeight)" class="edit-unit">g</text>
+					</view>
+				</view>
+			</view>
+			<view class="edit-ops">
+				<button class="btn-plain" @click="closeFabEdit">取消</button>
+				<button class="btn-primary btn-edit-ok" :class="{ disabled: !fabEditValue.trim() }"
+					@click="submitFabEdit">确定</button>
+			</view>
+		</view>
+	</uni-popup>
+
 	<uni-popup ref="addTplPopup" type="center" :mask-click="false">
 		<view class="add-tpl-card">
 			<view class="add-tpl-title">添加标签模板</view>
@@ -290,20 +329,38 @@
  * 打印：纯前端 HTML + window.print()（不依赖后端 print 接口）*/
 const fabricCo = uniCloud.importObject('fabric-manage', { customUI: true })
 
+/* 规格默认单位（与面料管理页同口径）：纯数值提交时自动补单位，回填时剥离 */
+const SPEC_UNITS = { width: 'cm', weight: 'g' }
+/* 值里出现字母或汉字 = 用户已自带单位 */
+function hasUnitText(v) {
+	return /[a-zA-Z\u4e00-\u9fa5]/.test(String(v || ''))
+}
+function withSpecUnit(v, unit) {
+	const s = String(v || '').trim()
+	if (!s || hasUnitText(s)) return s
+	return s + unit
+}
+function stripSpecUnit(v, unit) {
+	const s = String(v || '').trim()
+	const esc = String(unit).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+	return s.replace(new RegExp('\\s*' + esc + '$', 'i'), '').trim()
+}
+
 /* 标签纸模板：name 显示名 / size 规格 / page 实际打印尺寸 / fontSize 推荐字号 / lineHeight 行高 / builtin 是否系统预置
  * 每张能放多少色不写死，由 paginateColors() 按标签实际尺寸与当前样式实时估算
- * 启动时与用户自定义模板合并（用户可加 / 删任意模板；删预置只是 hiddenBuiltins 过滤，不动源数据） */
+ * 启动时与用户自定义模板合并（用户可加 / 删任意模板；删预置只是 hiddenBuiltins 过滤，不动源数据）
+ * 预置只保留实际在用的三种热敏规格（80×50 / 80×40 / 60×40）；浏览器无法枚举打印机驱动纸张
+ * 列表（安全沙箱），打印时在「打印机属性」中选与模板同名/同尺寸纸张，尺寸一致排版即不会错位 */
 const BUILTIN_TEMPLATES = {
-	'80x80': { key: '80x80', name: '热敏 80×80', size: '80×80mm', page: { w: '80mm', h: '80mm' }, fontSize: 11, lineHeight: 1.5, builtin: true },
-	'100x80': { key: '100x80', name: '热敏 100×80', size: '100×80mm', page: { w: '100mm', h: '80mm' }, fontSize: 12, lineHeight: 1.5, builtin: true },
-	'70x50': { key: '70x50', name: '热敏 70×50', size: '70×50mm', page: { w: '70mm', h: '50mm' }, fontSize: 10, lineHeight: 1.4, builtin: true },
-	'a4': { key: 'a4', name: 'A4 大标签', size: '210×297mm', page: { w: '210mm', h: '297mm' }, fontSize: 14, lineHeight: 1.6, builtin: true },
+	'80x50': { key: '80x50', name: '热敏 80×50', size: '80×50mm', page: { w: '80mm', h: '50mm' }, fontSize: 11, lineHeight: 1.4, builtin: true },
+	'80x40': { key: '80x40', name: '热敏 80×40', size: '80×40mm', page: { w: '80mm', h: '40mm' }, fontSize: 11, lineHeight: 1.4, builtin: true },
+	'60x40': { key: '60x40', name: '热敏 60×40', size: '60×40mm', page: { w: '60mm', h: '40mm' }, fontSize: 10, lineHeight: 1.4, builtin: true },
 }
 
 /* ── 容量估算常量 / 工具（与打印 CSS 的尺寸口径保持一致） ── */
 const MM2PX = 3.7795        // 1mm ≈ 3.7795px（96dpi）
 const PAGE_PAD_V_MM = 2    // .print-page 上下内边距 2mm
-const PAGE_PAD_H_MM = 4    // .print-page 左右内边距 4mm
+const PAGE_PAD_H_MM = 2    // .print-page 左右内边距 2mm
 const COL_GAP_MM = 3        // 颜色列间距 3mm（.lbl-list gap）
 const ATTR_GAP_MM = 0.8     // 属性行 margin-top 0.8mm
 /* 字符宽度估算（em）：CJK 0.95em，半角 0.55em（较原 1/0.58 各 -5%）
@@ -354,11 +411,18 @@ export default {
 		return {
 			fabrics: [],
 			loading: false,
-			template: '80x80',
+			template: '80x50',
 			selectedColors: {},        // { fabricId: Set<colorId> }：品名单选，最多一个 key（值为该品名全部颜色）
 			dropdownOpen: false,       // 品名下拉是否展开
 			fabricKeyword: '',         // 下拉内搜索关键词
 			searchFocus: false,        // 搜索框自动聚焦状态
+			/* ── 编辑品名弹窗（就地编辑当前选中品名，字段与面料管理页同款） ── */
+			fabEditFabric: null,
+			fabEditValue: '',
+			fabEditCode: '',
+			fabEditWidth: '',
+			fabEditWeight: '',
+			fabEditFocus: false,
 			/* ── 标签配置 ── */
 			groups: { tpl: true, fabric: true, content: true, style: false },  // 配置分组的展开态
 			printFields: { ...DEFAULT_PRINT_FIELDS },                          // 勾选的打印字段
@@ -380,7 +444,7 @@ export default {
 			return [...builtins, ...this.customTemplates]
 		},
 		currentTpl() {
-			return this.templates.find((t) => t.key === this.template) || this.templates[0] || BUILTIN_TEMPLATES['80x80']
+			return this.templates.find((t) => t.key === this.template) || this.templates[0] || BUILTIN_TEMPLATES['80x50']
 		},
 		pageWidth() { return this.currentTpl.page.w },
 		pageHeight() { return this.currentTpl.page.h },
@@ -458,9 +522,6 @@ export default {
 		selectedFabrics() {
 			return this.fabrics.filter((f) => (this.selectedColors[f.id] || new Set()).size > 0)
 		},
-		selectedColorCount() {
-			return Object.values(this.selectedColors).reduce((s, set) => s + set.size, 0)
-		},
 		selectedFabricCount() { return this.selectedFabrics.length },
 		/* 触发按钮文本：未选 → 占位；已选 → 该品名 */
 		selectedFabricText() {
@@ -491,7 +552,9 @@ export default {
 			return sheets
 		},
 		totalSheets() { return this.labelSheets.length },
-		totalColors() { return this.selectedColorCount },
+		totalColors() {
+			return Object.values(this.selectedColors).reduce((s, set) => s + set.size, 0)
+		},
 	},
 	watch: {
 		/* 任一配置变化 → 立即落盘，下次进入页面自动还原 */
@@ -729,6 +792,66 @@ export default {
 			})
 		},
 		resetSelection() { this.selectedColors = {} },
+		/* 产品设置：已选品名 → 直接弹「编辑品名」弹窗就地编辑（不跳页）；
+		 * 未选品名 → 提醒先选品名（不跳转） */
+		goFabricSetting() {
+			const f = this.currentFabric
+			if (!f) {
+				uni.showToast({ title: '请先选择品名', icon: 'none' })
+				return
+			}
+			this.openFabEdit(f)
+		},
+		/* 打开编辑品名弹窗：字段回填（规格剥掉默认单位，单位由右侧后缀展示） */
+		openFabEdit(f) {
+			this.fabEditFabric = f
+			this.fabEditValue = f.name || ''
+			this.fabEditCode = f.code || ''
+			this.fabEditWidth = stripSpecUnit(f.width, SPEC_UNITS.width)
+			this.fabEditWeight = stripSpecUnit(f.weight, SPEC_UNITS.weight)
+			this.$refs.fabEditPopup.open()
+			// 等弹窗渲染完成再聚焦（uni-popup 动画期间 focus 会失效）
+			this.fabEditFocus = false
+			setTimeout(() => { this.fabEditFocus = true }, 250)
+		},
+		closeFabEdit() {
+			this.$refs.fabEditPopup.close()
+			this.fabEditFabric = null
+		},
+		/* 输入框右侧的默认单位：值里已自带单位时隐藏 */
+		showSpecUnit(v) {
+			return !hasUnitText(v)
+		},
+		/* 保存：fabric-manage.updateFabric（与面料管理页同接口）；成功后刷新本页品名数据，
+		 * labelSheets/headItems 均为 computed，品名与规格自动同步到预览 */
+		async submitFabEdit() {
+			const v = String(this.fabEditValue || '').trim()
+			if (!v) {
+				uni.showToast({ title: '请输入品名', icon: 'none' })
+				return
+			}
+			const fabric = this.fabEditFabric
+			const width = withSpecUnit(this.fabEditWidth, SPEC_UNITS.width)
+			const weight = withSpecUnit(this.fabEditWeight, SPEC_UNITS.weight)
+			try {
+				const res = await fabricCo.updateFabric({
+					id: fabric.id,
+					name: v,
+					code: this.fabEditCode,
+					width,
+					weight,
+				})
+				if (res && res.code === 0) {
+					this.closeFabEdit()
+					uni.showToast({ title: '已保存', icon: 'success' })
+					this.load()
+				} else {
+					uni.showToast({ title: (res && res.message) || '保存失败', icon: 'none' })
+				}
+			} catch (e) {
+				uni.showToast({ title: (e && e.message) || '保存失败', icon: 'none' })
+			}
+		},
 		doPrint() {
 			if (!this.labelSheets.length) {
 				uni.showToast({ title: '请先选择品名', icon: 'none' })
@@ -806,21 +929,23 @@ export default {
 				 * "另存为 PDF"直接得到正确纸型；物理打印时若驱动有同尺寸纸张会自动选中 */
 				@page{margin:0;size:${tpl.page.w} ${tpl.page.h}}
 				html,body{margin:0;padding:0;background:#fff}
-				.print-page{display:flex;flex-direction:column;padding:2mm 4mm;overflow:hidden;background:#fff;page-break-after:always;break-after:page;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI','PingFang SC','Microsoft YaHei',sans-serif}
+				.print-page{display:flex;flex-direction:column;padding:2mm 2mm;overflow:hidden;background:#fff;page-break-after:always;break-after:page;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI','PingFang SC','Microsoft YaHei',sans-serif}
 				.print-page:last-child{page-break-after:auto;break-after:auto}
-				.lbl-head{display:flex;align-items:center;justify-content:space-between;font-weight:700;color:#1d2129}
-				.lbl-name{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+				.lbl-head{display:flex;align-items:center;justify-content:center;font-weight:600;color:#1d2129}
+				.lbl-name{flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 				.lbl-head-extra{flex-shrink:0;margin-left:2mm;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:35%}
-				.lbl-attrs{display:flex;flex-wrap:wrap;gap:0.5mm 3mm;color:#4e5969;margin-top:0.8mm}
-				.lbl-attrs-foot{display:flex;flex-wrap:wrap;gap:0.5mm 3mm;color:#4e5969;margin-top:auto;padding-top:1mm;border-top:0.3mm dashed #e5e6eb}
-				.lbl-attr{white-space:nowrap}
-				.lbl-attr-k{color:#86909c;margin-right:0.5mm}
+				.lbl-attrs{display:flex;flex-wrap:wrap;gap:0.5mm 3mm;color:#1d2129;margin-top:0.8mm}
+				.lbl-attrs-foot{display:flex;flex-wrap:wrap;gap:0.5mm 3mm;color:#1d2129;margin-top:auto;padding-top:1mm;border-top:0.3mm dashed #e5e6eb}
+				.lbl-attr{display:inline-flex;align-items:baseline;white-space:nowrap;font-weight:500}
+				/* 字段名与字段内容统一 #1d2129（标签内文字色号统一） */
+				.lbl-attr-k{color:#1d2129;margin-right:0.5mm}
+				.lbl-attr-v{color:#1d2129}
 				.lbl-rule{border-top:1px dashed #c9cdd4;margin:1mm 0}
-				.lbl-list{flex:1;display:flex;overflow:hidden;${listExtra}}
+				.lbl-list{flex:1;min-height:0;display:flex;overflow:hidden;${listExtra}}
 				.pc-bordered{border:0.5mm solid #1d2129}
 				.lbl-row{display:inline-flex;align-items:baseline;white-space:nowrap}
-				.lbl-num{font-family:'SF Mono',Consolas,monospace;color:#4e5969;flex-shrink:0}
-				.lbl-color{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+				.lbl-num{font-family:'DIN Alternate','Bahnschrift','Segoe UI',Arial,sans-serif;font-variant-numeric:tabular-nums;color:#1d2129;flex-shrink:0}
+				.lbl-color{font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 				.print-page,.print-page *{-webkit-print-color-adjust:exact;print-color-adjust:exact}
 			</style></head><body>${rows}</body></html>`
 		},
@@ -1497,7 +1622,7 @@ export default {
 .preview-page {
 	background: #fff;
 	box-shadow: 0 2px 8px rgba(0, 0, 0, 0.08);
-	padding: 2mm 4mm;
+	padding: 2mm 2mm;
 	display: flex;
 	flex-direction: column;
 	overflow: hidden;
@@ -1508,14 +1633,15 @@ export default {
 }
 
 /* ═══════════ 标签内容样式（屏幕 + 打印共用）═══════════ */
+/* 表头行：品名 + 编号整体水平居中（品名可收缩省略，编号不缩） */
 .lbl-head {
 	display: flex;
 	align-items: center;
-	justify-content: space-between;
-	font-weight: 700;
+	justify-content: center;
+	font-weight: 600;
 	color: #1d2129;
 }
-.lbl-name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.lbl-name { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 /* head 右侧字段（编号）：与品名样式保持一致（继承 .lbl-head 的 font-weight/color）；
  * 仅保留 max-width 35% 防止超长编号挤掉品名 + 省略号 */
 .lbl-head-extra {
@@ -1532,20 +1658,22 @@ export default {
 	flex-wrap: wrap;
 	gap: 0.5mm 3mm;
 	margin-top: 0.8mm;
-	color: #4e5969;
+	color: #1d2129;
 }
 /* 底部属性行：门幅 / 克重（贴底，margin-top:auto 由 .preview-page / .print-page 的 flex 推到底） */
 .lbl-attrs-foot {
 	display: flex;
 	flex-wrap: wrap;
 	gap: 0.5mm 3mm;
-	color: #4e5969;
+	color: #1d2129;
 	margin-top: auto;
 	padding-top: 1mm;
 	border-top: 0.3mm dashed #e5e6eb;
 }
-.lbl-attr { display: inline-flex; align-items: baseline; white-space: nowrap; }
-.lbl-attr-k { color: #86909c; margin-right: 0.5mm; }
+/* 规格行与颜色名样式一致：#1d2129 + 500 字重（k/v 一并继承） */
+.lbl-attr { display: inline-flex; align-items: baseline; white-space: nowrap; font-weight: 500; }
+/* 字段名与字段内容统一 #1d2129（标签内文字色号统一，黑白打印清晰可辨） */
+.lbl-attr-k { color: #1d2129; margin-right: 0.5mm; }
 .lbl-attr-v { color: #1d2129; }
 .lbl-rule {
 	border-top: 1px dashed #c9cdd4;
@@ -1554,6 +1682,7 @@ export default {
 /* 颜色横向排列：flex-wrap 流式，chip 宽度随文字自适应，行满自动换行 */
 .lbl-list {
 	flex: 1;
+	min-height: 0;   /* 允许收缩到分配高度内：内容溢出时自身裁剪，保住贴底的门幅/克重 */
 	display: flex;
 	flex-wrap: wrap;
 	align-content: flex-start;
@@ -1569,15 +1698,103 @@ export default {
 	white-space: nowrap;
 	max-width: 100%;
 }
-/* 序号紧贴颜色名：等宽数字，不再预留对齐宽度 */
+/* 序号紧贴颜色名：DIN 风格数字紧凑美观（macOS/Win 各有对应实现），tabular-nums 保证多位序号对齐 */
 .lbl-num {
-	font-family: 'SF Mono', 'SFMono-Regular', Consolas, monospace;
+	font-family: 'DIN Alternate', 'Bahnschrift', 'Segoe UI', Arial, sans-serif;
 	font-variant-numeric: tabular-nums;
-	color: #4e5969;
+	color: #1d2129;
 	flex-shrink: 0;
 }
-.lbl-color { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* 颜色名与规格行统一 500 字重：适度强调、热敏打印仍清晰 */
+.lbl-color { font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 /* ── 标签样式选项（与打印 HTML 的 pg-* 保持同一套逻辑） ── */
 .pg-bordered { border: 0.5mm solid #1d2129; }
+
+/* ── 编辑品名弹窗（样式与面料管理页同款） ── */
+.edit-card {
+	width: 440px;
+	max-width: 86vw;
+	background: #fff;
+	border-radius: 10px;
+	box-shadow: 0 8px 40px rgba(0, 0, 0, 0.14);
+	padding: 24px 24px 20px;
+}
+.edit-title {
+	font-size: 16px;
+	font-weight: 600;
+	color: #303133;
+}
+.edit-sub {
+	margin-top: 6px;
+	font-size: 12px;
+	color: #909399;
+}
+.edit-fields {
+	display: flex;
+	flex-direction: column;
+	gap: 12px;
+	margin: 16px 0 20px;
+}
+.edit-field {
+	display: flex;
+	align-items: center;
+	gap: 12px;
+}
+.edit-field-label {
+	flex-shrink: 0;
+	width: 62px;
+	font-size: 13px;
+	color: #606266;
+	text-align: right;
+}
+.edit-input {
+	width: auto;
+	height: 38px;
+	padding: 0 12px;
+	border: 1px solid #dcdfe6;
+	border-radius: 6px;
+	font-size: 14px;
+	color: #303133;
+	transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+.edit-input:focus {
+	border-color: #2979ff;
+}
+.edit-input-inline {
+	flex: 1;
+	min-width: 0;
+}
+/* 带默认单位的输入框：单位贴在输入框内部右侧 */
+.edit-input-wrap {
+	flex: 1;
+	min-width: 0;
+	display: flex;
+	align-items: center;
+	position: relative;
+}
+.edit-input-wrap .edit-input-inline {
+	width: 100%;
+	padding-right: 42px;
+}
+.edit-unit {
+	position: absolute;
+	right: 12px;
+	top: 50%;
+	transform: translateY(-50%);
+	font-size: 13px;
+	color: #909399;
+	pointer-events: none;
+}
+.edit-ops {
+	display: flex;
+	justify-content: flex-end;
+	gap: 10px;
+}
+.btn-edit-ok {
+	height: 36px;
+	line-height: 36px;
+	font-size: 14px;
+	padding: 0 18px;
+}
 </style>

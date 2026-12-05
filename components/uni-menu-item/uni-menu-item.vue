@@ -6,7 +6,7 @@
 		}"
 		:style="{
 			paddingLeft:paddingLeft,
-			'background-color':active?activeBackgroundColor:''
+			'background-color':(active && activeBackgroundColor) ? activeBackgroundColor : ''
 		}"
 	 @click="onClickItem">
 		<slot></slot>
@@ -35,8 +35,9 @@
 		data() {
 			return {
 				active: false,
-				activeTextColor: '#42B983',
-				textColor: '#303133',
+				// 文字颜色统一由 uni.scss 的 $menu-text-color 系列变量经 CSS 控制，JS 默认值留空
+				activeTextColor: '',
+				textColor: '',
 				activeBackgroundColor: ''
 			};
 		},
@@ -98,37 +99,36 @@
 </script>
 
 <style lang="scss">
+	/* 深蓝侧栏主题：浅色文字 + 半透明 hover + 激活项蓝底白字 */
 	.uni-menu-item {
 		display: flex;
 		align-items: center;
 		padding: 0 20px;
 		height: 56px;
 		line-height: 56px;
-		color: #303133;
+		color: $menu-text-color;
 		transition: all 0.3s;
 		cursor: pointer;
-		// border-bottom: 1px #f5f5f5 solid;
 	}
 
 	.uni-menu-item:hover {
 		outline: none;
-		background-color: #EBEBEB;
+		background-color: $menu-bg-color-hover;
 		transition: all 0.3s;
 	}
 
-	.is-active {
-		color: $uni-color-primary;
-		// background-color: #ecf8f3;
+	.uni-menu-item.is-active {
+		color: $menu-text-color-actived;
+		background-color: $menu-bg-color-actived;
 	}
 
 	.is-disabled {
-		// background-color: #f5f5f5;
-		color: #999;
+		color: $menu-text-color-disabled;
 	}
 
 	.uni-menu-item.is-disabled:hover {
 		background-color: inherit;
-		color: #999;
+		color: $menu-text-color-disabled;
 		cursor: not-allowed;
 	}
 </style>

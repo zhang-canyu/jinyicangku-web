@@ -1,10 +1,5 @@
 <template>
 	<view class="page">
-		<!-- ── 页面头：标题 + 统计 + 主操作 ── -->
-		<view class="uni-header">
-			<uni-stat-breadcrumb class="uni-stat-breadcrumb-on-phone" />
-		</view>
-
 		<view class="page-container">
 			<view class="page-header">
 				<view class="page-header-info">
@@ -218,6 +213,9 @@ const SEARCH_DEBOUNCE = 300
  * 避免页面间频繁切换重复拉全量（新增/编辑后是主动 load()，不受此限制） */
 const LOAD_THROTTLE_MS = 30000
 
+/* 品名全量列表的本地快照 key：冷加载时先渲染快照消除闪现，云端返回后覆盖更新 */
+const LIST_CACHE_KEY = 'fabric-manage:list-cache'
+
 /* ── 规格字段默认单位（门幅 cm / 克重 g）
  * 输入框只填数值，单位在右侧常驻展示，提交时自动补齐；
  * 若用户自己写了单位（如 180g/m²），则原样保留、不再追加后缀 ── */
@@ -288,15 +286,29 @@ export default {
 	},
 	methods: {
 		/* ── 数据 ── */
-		/* 拉取云端全量品名（keyword 留空：过滤交给 applyFilter 在本地做） */
+		/* 拉取云端全量品名（keyword 留空：过滤交给 applyFilter 在本地做）
+		 * 冷加载闪现修复：先渲染本地快照（stale-while-revalidate），云端返回后静默替换；
+		 * 接口失败时保留现有数据不清屏 */
 		async load(preselectId) {
 			this.lastLoadAt = Date.now()
-			this.loading = true
+			if (!this.allList.length) {
+				try {
+					const cached = uni.getStorageSync(LIST_CACHE_KEY)
+					if (Array.isArray(cached) && cached.length) {
+						this.allList = cached
+						this.applyFilter()
+						this.ensureSelection(preselectId)
+					}
+				} catch (e) { /* ignore */ }
+			}
+			/* 有缓存渲染时不再显示 loading 态，避免「加载中→数据」二次跳变 */
+			this.loading = !this.allList.length
 			try {
 				const res = await fabricCo.list({ keyword: '' })
 				this.allList = (res && res.code === 0 && res.data.list) || []
+				try { uni.setStorageSync(LIST_CACHE_KEY, this.allList) } catch (e) { /* ignore */ }
 			} catch (e) {
-				this.allList = []
+				/* 保留缓存/旧数据，不清空 */
 			} finally {
 				this.loading = false
 			}

@@ -21,6 +21,8 @@
 				menus: [],
 				userMenu: [],
 				famliy: [],
+				// 菜单加载失败自动重试次数（首次进入登录态未就绪时会失败，重试后可恢复）
+				loadRetryCount: 0,
 
 			};
 		},
@@ -31,10 +33,10 @@
 				type: String,
 				default: ''
 			},
-			// 当前激活菜单的文字颜色
+			// 当前激活菜单的文字颜色（默认走 CSS 的 $menu-text-color-actived）
 			activeTextColor: {
 				type: String,
-				default: '#42B983'
+				default: ''
 			},
 			// 是否只保持一个子菜单的展开
 			uniqueOpened: {
@@ -86,6 +88,13 @@
 		},
 		created() {
 			if (this.hasLocalData(this.localdata)) return
+			// 优先用上次云端查询的本地缓存立即渲染菜单（秒开，不依赖网络与登录态就绪时序），
+			// 云端刷新成功后覆盖缓存与渲染
+			const cached = uni.getStorageSync('uni-admin-menus-cache')
+			if (Array.isArray(cached) && cached.length) {
+				this.menus = cached
+				this.userMenu = this.getUserMenu(this.menus)
+			}
 			// #ifndef H5
 			this.load()
 			// #endif
@@ -112,7 +121,11 @@
 				})
 
 				// 删除无权限访问的菜单
-				if (!role.includes('admin')) {
+				// 注意：uniCloud.getCurrentUserInfo() 同步解析本地 token，首次冷启动时
+				// role 可能尚未就绪（空数组）。若此时执行过滤，未配置 permission 的叶子节点
+				// 会被整体丢弃，导致菜单“加载不全、刷新后恢复”。因此仅在本地已解析出角色
+				// 且非 admin 时才过滤；菜单表 schema read:true，数据可见性由云端兜底。
+				if (role && role.length && !role.includes('admin')) {
 					menuList = menuList.filter(item => {
 						if (item.isLeafNode) {
 							if (item.permission && item.permission.length) {
@@ -151,9 +164,21 @@
 					} = res.result
 					this.menus = data
 					this.userMenu = this.getUserMenu(this.menus)
+					// 云端刷新成功后写本地缓存，下次打开页面直接秒开
+					uni.setStorageSync('uni-admin-menus-cache', data)
+					// 加载成功后重置重试计数，登录态变化后仍可重试
+					this.loadRetryCount = 0
 				}).catch((err) => {
 					this.mixinDatacomLoading = false
 					this.mixinDatacomErrorMessage = err
+					// 首次进入时登录态可能尚未就绪，clientDB 以匿名身份查询被拒导致菜单空白，
+					// 延迟自动重试一次，避免必须手动刷新页面才能看到菜单
+					if (this.loadRetryCount < 1) {
+						this.loadRetryCount++
+						setTimeout(() => {
+							this.load()
+						}, 2000)
+					}
 				})
 			},
 			getMenuAncestor(menuId, menus) {

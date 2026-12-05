@@ -1,5 +1,5 @@
 <template>
-	<view class="uni-nav-menu" :style="{'background-color':backgroundColor}">
+	<view class="uni-nav-menu" :style="backgroundColor ? { 'background-color': backgroundColor } : ''">
 		<slot>
 			<uni-menu-sidebar :data="data"></uni-menu-sidebar>
 		</slot>
@@ -27,25 +27,25 @@
 				type: Boolean,
 				default: false
 			},
-			// 菜单的背景色
+			// 菜单的背景色（默认走 CSS 的 $menu-bg-color 深蓝主题）
 			backgroundColor: {
 				type: String,
-				default: '#fff'
+				default: ''
 			},
-			// 菜单的文字颜色
+			// 菜单的文字颜色（默认走 CSS 的 $menu-text-color，仅显式传入时内联覆盖）
 			textColor: {
 				type: String,
-				default: '#303133'
+				default: ''
 			},
-			// 当前激活菜单的文字颜色
+			// 当前激活菜单的文字颜色（默认走 CSS 的 $menu-text-color-actived）
 			activeTextColor: {
 				type: String,
-				default: '#42B983'
+				default: ''
 			},
-			// 当前激活菜单的背景色
+			// 当前激活菜单的背景色（默认空值，走 CSS 的激活态样式：蓝底白字）
 			activeBackgroundColor: {
 				type: String,
-				default: 'inherit'
+				default: ''
 			},
 			// 如果 index 为 Object ，需要指定选中字段的名称
 			activeKey: {
@@ -203,7 +203,7 @@
 	.uni-nav-menu {
 		width: 240px;
 		// min-height: 500px;
-		background-color: #FFFFFF;
+		background-color: $menu-bg-color;
 		font-size: 14px;
 	}
 </style>

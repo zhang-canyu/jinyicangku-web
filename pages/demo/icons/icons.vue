@@ -53,6 +53,12 @@
 				type: Boolean,
 				// 默认值为 true
 				default: true
+			},
+			// 选择模式：点击图标不复制剪贴板，而是 emit('select', 类名)
+			// 供菜单管理等表单页面直接回填（演示页不传此属性，保持复制行为）
+			selectMode: {
+				type: Boolean,
+				default: false
 			}
 		},
 
@@ -62,6 +68,12 @@
 			setClipboardData(type, icon) {
 				// 定义变量 data，值为 'uni-icons-' 加上 icon 参数
 				let data = 'uni-icons-' + icon
+
+				// 选择模式：向父页面抛出选中类名，由父页面回填表单
+				if (this.selectMode) {
+					this.$emit('select', data)
+					return
+				}
 
 				// 如果 this.tag 为真且 type 等于 'tag'
 				if (this.tag && type === 'tag') {

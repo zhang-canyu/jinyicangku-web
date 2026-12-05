@@ -28,6 +28,8 @@ function toView(row) {
 		supplier: row.supplier || '',
 		customerId: row.customer_id || '',
 		count: row.count || 0,
+		/* 米数：total_meters 优先，历史行缺失用 rolls 细码求和兜底（列表接口排除 rolls，兜底仅在详情生效） */
+		meter: row.total_meters || (row.rolls || []).reduce((s, v) => s + (Number(v) || 0), 0),
 		rolls: row.rolls || [],
 		date: row.date || '',
 		time: row.time || '',
@@ -240,6 +242,48 @@ module.exports = {
 		const data = await inboundTodayStats()
 		_statsCache.set('in', { at: Date.now(), data })
 		return ok(data)
+	},
+
+	/* ── 接口：近 N 天每日入库条数（admin 首页出入库曲线图）
+	 * 口径与 inboundTodayStats（今日入库）严格一致：
+	 *   status ∈ 已入库/已完成（兼容历史「已完成」），到货与退货都计入条数
+	 *   归日按登记日期 date（字符串 yyyy-MM-DD，入库单创建时生成的东八区日期）
+	 * 参数：days（默认 7，上限 30，与出库侧 dailyOutCount 上限对齐）
+	 * 返回：{ list: [{ date: 'YYYY-MM-DD', label: 'MM-DD', count }] }，无数据的日子补 0 ── */
+	async dailyInCount(params) {
+		const denied = await checkLogin(this)
+		if (denied) return denied
+		const days = Math.min(30, Math.max(1, parseInt((params || {}).days, 10) || 7))
+		const cmd = uniCloud.database().command
+		const p = (x) => String(x).padStart(2, '0')
+		const dayKey = (ts) => {
+			const d = new Date(Number(ts) + 8 * 3600 * 1000)
+			return `${d.getUTCFullYear()}-${p(d.getUTCMonth() + 1)}-${p(d.getUTCDate())}`
+		}
+		const todayStart = Date.parse(`${dayKey(Date.now())}T00:00:00+08:00`)
+		const dateKeys = []
+		for (let i = days - 1; i >= 0; i--) dateKeys.push(dayKey(todayStart - i * 24 * 3600 * 1000))
+		/* date 是字符串字段，直接 in 匹配区间内所有日期；
+		 * 分页取回（1000/批）后内存按日累加，避免云函数 get 单批上限静默截断 */
+		const BATCH = 1000
+		const inMap = {}
+		let offset = 0
+		for (;;) {
+			const res = await col()
+				.where({ status: cmd.in(['已入库', '已完成']), date: cmd.in(dateKeys) })
+				.field({ count: true, date: true })
+				.skip(offset)
+				.limit(BATCH)
+				.get()
+			const rows = res.data || []
+			rows.forEach((r) => {
+				if (r.date) inMap[r.date] = (inMap[r.date] || 0) + (Number(r.count) || 0)
+			})
+			if (rows.length < BATCH) break
+			offset += BATCH
+		}
+		const list = dateKeys.map((date) => ({ date, label: date.slice(5), count: inMap[date] || 0 }))
+		return ok({ list })
 	},
 
 	/* ── 接口：入库单详情（只读，登录用户可见；编辑/确认仍限仓管级） ── */

@@ -1,12 +1,14 @@
 <template>
 	<view class="uni-sub-menu">
 		<view class="uni-sub-menu__title"  :class="{'is-disabled':disabled}" :style="{paddingLeft:paddingLeft}" @click="select">
-			<view class="uni-sub-menu__title-sub" :style="{color:disabled?'#999':textColor}">
+			<!-- 文字颜色默认走 CSS 的 $menu-text-color 系列变量，仅显式传入 textColor 时内联覆盖 -->
+			<view class="uni-sub-menu__title-sub" :style="textColor && !disabled ? { color: textColor } : ''">
 				<slot name="title"></slot>
 			</view>
-			<uni-icons class="uni-sub-menu__icon" :class="{transition:isOpen}" type="down" color="#bbb" size="14"></uni-icons>
+			<!-- uni-icons 的 color 是 JS 属性无法引用 scss 变量，取值与 $menu-brand-slogan-color 保持一致 -->
+			<uni-icons class="uni-sub-menu__icon" :class="{transition:isOpen}" type="down" color="#8fa3c8" size="14"></uni-icons>
 		</view>
-		<view class="uni-sub-menu__content" :class="{'uni-sub-menu--close':!isOpen}" :style="{'background-color':backgroundColor}">
+		<view class="uni-sub-menu__content" :class="{'uni-sub-menu--close':!isOpen}" :style="backgroundColor ? { 'background-color': backgroundColor } : ''">
 			<view id="content--hook">
 				<slot></slot>
 			</view>
@@ -37,10 +39,10 @@
 				type: Boolean,
 				default: false
 			},
-			// 展开菜单的背景色
+			// 展开菜单的背景色（默认走 CSS 的 $sub-menu-bg-color）
 			backgroundColor: {
 				type: String,
-				default: '#f5f5f5'
+				default: ''
 			},
 		},
 		data() {
@@ -48,7 +50,8 @@
 				height: 0,
 				oldheight: 0,
 				isOpen: false,
-				textColor:'#303133'
+				// 文字颜色统一由 uni.scss 的 $menu-text-color 系列变量经 CSS 控制，JS 默认值留空
+				textColor: ''
 			};
 		},
 		computed: {
@@ -117,15 +120,14 @@
 		padding-right: 10px;
 		height: 56px;
 		line-height: 56px;
-		color: #303133;
+		color: $menu-text-color;
 		cursor: pointer;
-		/* border-bottom: 1px #f5f5f5 solid; */
 	}
 
 	.uni-sub-menu__title:hover {
-		color: #42B983;
+		color: $menu-text-color-actived;
 		outline: none;
-		background-color: #EBEBEB;
+		background-color: $menu-bg-color-hover;
 	}
 
 	.uni-sub-menu__title-sub {
@@ -153,12 +155,11 @@
 	}
 
 	.is-disabled {
-		/* background-color: #f5f5f5; */
-		color: red;
+		color: $menu-text-color-disabled;
 	}
 	.uni-sub-menu__title.is-disabled:hover {
 		background-color: inherit;
-		color: #999;
+		color: $menu-text-color-disabled;
 		cursor: not-allowed;
 	}
 

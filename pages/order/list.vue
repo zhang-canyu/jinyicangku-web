@@ -1,86 +1,85 @@
 <template>
-	<view class="fix-top-window">
-		<view class="uni-header">
-			<uni-stat-breadcrumb class="uni-stat-breadcrumb-on-phone" />
-			<view class="uni-group">
-				<input class="uni-search" type="text" v-model="keyword" @confirm="onSearch"
-					placeholder="搜索单号 / 客户 / 品名 / 颜色" />
-				<button class="uni-button hide-on-phone" type="default" size="mini" @click="onSearch">搜索</button>
-			</view>
-			<view class="filter-chips-row">
-				<view class="chip-group">
-					<text class="chip-group-label">类型</text>
-					<view v-for="(t,i) in typeOptions" :key="'t'+i" class="chip"
-						:class="{ active: typeIndex===i }" @tap="pickType(i)">{{ t }}</view>
-				</view>
-				<view class="chip-group">
-					<text class="chip-group-label">状态</text>
-					<view v-for="(s,i) in statusOptions" :key="'s'+i" class="chip"
-						:class="{ active: statusIndex===i }" @tap="pickStatus(i)">{{ s }}</view>
-				</view>
-				<!-- 日期 + 操作员 包在同一行（操作员始终在日期右侧） -->
-				<view class="date-operator-row">
+	<view class="page">
+		<view class="page-container">
+			<!-- 筛选卡：单行布局——类型/状态/日期 chips 靠左，搜索/操作员/重置靠右 -->
+			<view class="uni-stat--x p-m filter-bar">
+				<view class="filter-item">
+					<text class="filter-label">类型</text>
 					<view class="chip-group">
-						<text class="chip-group-label">日期</text>
-						<view v-for="(d,i) in dateQuickOptions" :key="'d'+i" class="chip"
-							:class="{ active: datePresetIndex===i }" @tap="pickDatePreset(i)">{{ d }}</view>
+						<view v-for="(t, i) in typeOptions" :key="'t' + i" class="chip"
+							:class="{ active: typeIndex === i }" @tap="pickType(i)">{{ t }}</view>
 					</view>
-					<view class="chip-group operator-group">
-						<text class="chip-group-label">操作员</text>
-						<uni-data-select v-model="operatorIndex" :localdata="operatorSelectOptions"
-							placeholder="全部" :clear="false" :style="{ width: '160rpx' }"
-							@change="onOperatorChange" />
+				</view>
+				<view class="filter-item">
+					<text class="filter-label">日期</text>
+					<view class="chip-group">
+						<view v-for="(d, i) in dateQuickOptions" :key="'d' + i" class="chip"
+							:class="{ active: datePresetIndex === i }" @tap="pickDatePreset(i)">{{ d }}</view>
+					</view>
+				</view>
+				<!-- 右侧组：状态 + 搜索 + 操作员 + 重置（状态紧挨搜索左侧；窄屏放不下时自动换行） -->
+				<view class="filter-right">
+					<view class="filter-item">
+						<text class="filter-label">状态</text>
+						<uni-data-select class="filter-select" v-model="statusIndex" :localdata="statusSelectOptions"
+							placeholder="全部" :clear="false" @change="onStatusChange" />
+					</view>
+					<view class="filter-item filter-grow">
+						<text class="filter-label">搜索</text>
+						<input class="filter-input" type="text" v-model="keyword" @confirm="onSearch"
+							placeholder="单号 / 客户 / 品名 / 颜色" />
+					</view>
+					<view class="filter-item">
+						<text class="filter-label">操作员</text>
+						<uni-data-select class="filter-select" v-model="operatorIndex" :localdata="operatorSelectOptions"
+							placeholder="全部" :clear="false" @change="onOperatorChange" />
+					</view>
+					<view class="filter-item">
+						<view class="filter-reset" @click="resetFilter">重置</view>
 					</view>
 				</view>
 			</view>
-		</view>
 
-		<view class="uni-container">
-			<uni-table ref="table" :loading="loading" :emptyText="emptyText" border stripe>
-				<uni-tr>
-					<uni-th align="left">单号</uni-th>
-					<uni-th align="left">客户</uni-th>
-					<uni-th align="center">类型</uni-th>
-					<uni-th align="center">状态</uni-th>
-					<uni-th align="right">条数 / 米数</uni-th>
-					<uni-th align="left">操作员</uni-th>
-					<uni-th align="center">日期</uni-th>
-					<uni-th align="center">操作</uni-th>
-				</uni-tr>
-				<uni-tr v-for="o in list" :key="o.id">
-					<uni-td align="left">
-						<view class="order-no">{{ o.no || '—' }}</view>
-					</uni-td>
-					<uni-td align="left">
-						<view class="customer" @click="openDetail(o)">{{ o.customer || '—' }}</view>
-					</uni-td>
-					<uni-td align="center">
-						<view class="type-tag" :class="'type-tag-' + (o.source || '')">
-							<text>{{ sourceText(o) }}</text>
-						</view>
-					</uni-td>
-					<uni-td align="center">
-						<view class="status-dot" :title="o.status || '—'">
-							<uni-icons v-if="statusIcon(o.status)" :type="statusIcon(o.status)" size="20"
-								:color="iconColorFor(statusTag(o.status))" />
-						</view>
-					</uni-td>
-					<uni-td align="right">{{ amountText(o) }}</uni-td>
-					<uni-td align="left">{{ o.operator || o.createdName || '—' }}</uni-td>
-					<uni-td align="center">
-						<view class="date-time">
+			<!-- 8 列主表（云对象分页，当前为云端实时数据） -->
+			<view class="uni-stat--x p-m table-card">
+				<view v-if="list.length" class="od-table">
+					<view class="od-row od-head">
+						<text class="od-no">单号</text>
+						<text class="od-cust">客户</text>
+						<text class="od-badge-col">类型</text>
+						<text class="od-badge-col">状态</text>
+						<text class="od-num">条数 / 米数</text>
+						<text class="od-op">操作员</text>
+						<text class="od-date">日期</text>
+						<text class="od-act">操作</text>
+					</view>
+					<view v-for="o in list" :key="o.id" class="od-row">
+						<text class="od-no">{{ o.no || '—' }}</text>
+						<text class="od-cust od-link" @click="openDetail(o)">{{ o.customer || '—' }}</text>
+						<text class="od-badge-col">
+							<text class="od-type" :class="'type-tag-' + (o.source || '')">{{ sourceText(o) }}</text>
+						</text>
+						<text class="od-badge-col">
+							<text class="od-status" :class="statusBadgeClass(o.status)">{{ o.status || '—' }}</text>
+						</text>
+						<text class="od-num">{{ amountText(o) }}</text>
+						<text class="od-op">{{ o.operator || o.createdName || '—' }}</text>
+						<text class="od-date">
 							<text>{{ o.date || '—' }}</text>
-							<text v-if="o.time" class="time-text">{{ o.time }}</text>
-						</view>
-					</uni-td>
-					<uni-td align="center">
-						<button class="uni-button" size="mini" type="primary" @click="openDetail(o)">详情</button>
-					</uni-td>
-				</uni-tr>
-			</uni-table>
+							<text v-if="o.time" class="od-time">{{ o.time }}</text>
+						</text>
+						<text class="od-act">
+							<text class="op-btn" @click="openDetail(o)">详情</text>
+						</text>
+					</view>
+				</view>
+				<view v-else class="table-empty">
+					<text>{{ loading ? '加载中…' : (emptyText || '暂无相关订单') }}</text>
+				</view>
+			</view>
 
-			<view class="uni-pagination-box">
-				<uni-pagination show-iconn show-page-size :page-size="pagination.size"
+			<view class="uni-pagination-box" v-if="pagination.count > pagination.size">
+				<uni-pagination show-icon show-page-size :page-size="pagination.size"
 					v-model="pagination.current" :total="pagination.count" @change="onPageChanged"
 					@pageSizeSize="onPageSizeChange" />
 			</view>
@@ -93,7 +92,13 @@
 		<uni-popup ref="detailPopup" type="right" :mask-click="true">
 			<view class="detail-popup">
 				<view class="detail-header">
-					<text class="detail-no">{{ currentOrder ? currentOrder.no : '—' }}</text>
+					<view class="detail-header-left">
+						<text class="detail-no">{{ currentOrder ? currentOrder.no : '—' }}</text>
+						<view v-if="currentOrder" class="od-type" :class="'type-tag-' + (currentOrder.source || '')">
+							{{ sourceText(currentOrder) }}</view>
+						<view v-if="currentOrder" class="od-status" :class="statusBadgeClass(currentOrder.status)">
+							{{ currentOrder.status || '—' }}</view>
+					</view>
 					<view class="detail-close" @tap="closeDetail">×</view>
 				</view>
 
@@ -262,7 +267,9 @@ export default {
 			typeOptions: TYPE_OPTIONS,
 			statusIndex: 0,
 			statusOptions: STATUS_OPTIONS,
-			datePresetIndex: 0,
+			/* 状态下拉数据源（uni-data-select 需 {text,value} 格式，value 为索引） */
+			statusSelectOptions: STATUS_OPTIONS.map((s, i) => ({ text: s, value: i })),
+			datePresetIndex: 1,
 			dateQuickOptions: DATE_QUICK_OPTIONS,
 			operatorIndex: 0,
 			operatorOptions: ['全部'],
@@ -334,8 +341,21 @@ export default {
 		},
 
 		onSearch() { this.load(true) },
+		/* 重置全部筛选条件并重新加载 */
+		resetFilter() {
+			this.keyword = ''
+			this.typeIndex = 0
+			this.statusIndex = 0
+			this.datePresetIndex = 1
+			this.operatorIndex = 0
+			this.load(true)
+		},
 		pickType(i) { this.typeIndex = i; this.load(true) },
 		pickStatus(i) { this.statusIndex = i; this.load(true) },
+		/* 状态下拉选中：v 为索引（与 v-model 双向绑定自动更新 statusIndex） */
+		onStatusChange(v) {
+			if (typeof v === 'number') this.load(true)
+		},
 		pickDatePreset(i) { this.datePresetIndex = i; this.load(true) },
 		onOperatorChange(v) {
 			// v 为选中的 value（即索引），与 v-model 双向绑定会自动更新 operatorIndex
@@ -436,9 +456,18 @@ export default {
 			return 'default'
 		},
 		/* ── 状态徽章辅助 ──
-		 * 状态列改为纯图标：圆形彩色背景 + 居中白图标，hover 出现 title tooltip
-		 *   statusIcon：状态 → uni-icons type（已发货故意返回空，不显示图标）
-		 *   iconColorFor：tag type → 状态色（橙=待办/蓝=进行/绿=终态/灰=未知） */
+		 * 状态列改为文字胶囊徽章（replenish 设计体系）：状态 → 颜色类
+		 *   待配货灰 / 待确认橙 / 待发货蓝 / 已发货绿 / 已完成实底绿（终态强标记）/ 已取消红 */
+		statusBadgeClass(s) {
+			return ({
+				'待配货': 'st-wait',
+				'待确认': 'st-confirm',
+				'待发货': 'st-ship',
+				'已发货': 'st-shipped',
+				'已完成': 'st-done',
+				'已取消': 'st-cancel',
+			})[s] || 'st-other'
+		},
 		statusIcon(s) { return STATUS_ICON[s] || '' },
 		iconColorFor(tagType) {
 			return ({ primary: '#2979ff', success: '#19be6b', warning: '#ff9900' })[tagType] || '#909399'
@@ -477,116 +506,240 @@ export default {
 </script>
 
 <style lang="scss" scoped>
-/* 筛选芯片行：类型 / 状态 / 日期+操作员 三组并排，自动换行 */
-.filter-chips-row {
-	display: flex;
-	flex-wrap: wrap;
-	align-items: center;
-	gap: 10px 22px;
-	margin-top: 2px;
+/* ══════════════════════════════════════════════
+ * 出库订单页（对齐补货提醒页设计体系：页头卡 / 筛选条卡 / 自绘全宽表）
+ * ══════════════════════════════════════════════ */
+.page-container {
+	padding: 16px;
 }
-/* 日期 + 操作员 子行：把这两组绑在一起，操作员始终在日期右侧（一起换行） */
-.date-operator-row {
+
+/* ── 筛选卡：单行布局——类型/状态/日期 chips 靠左，搜索/操作员/重置靠右 ── */
+.filter-bar {
 	display: flex;
 	align-items: center;
 	flex-wrap: wrap;
-	gap: 10px 22px;
+	gap: 12px 24px;
+	margin-bottom: 16px;
 }
-/* 操作员组：紧贴日期右侧（用 margin-left:auto 在窄屏时推到该行最右） */
-.operator-group {
+.filter-right {
+	display: flex;
+	align-items: center;
+	flex-wrap: wrap;
+	gap: 12px 16px;
 	margin-left: auto;
 }
+.filter-item {
+	display: flex;
+	align-items: center;
+	gap: 8px;
+}
+.filter-grow {
+	flex: 1;
+	max-width: 320px;
+	min-width: 220px;
+}
+.filter-label {
+	font-size: 13px;
+	color: #4e5969;
+	flex-shrink: 0;
+}
+.filter-input {
+	flex: 1;
+	height: 32px;
+	padding: 0 10px;
+	border: 1px solid #e5e6eb;
+	border-radius: 4px;
+	font-size: 13px;
+	color: #1d2129;
+	background: #fff;
+}
+.filter-select {
+	width: 150px;
+}
+.filter-reset {
+	height: 32px;
+	line-height: 32px;
+	padding: 0 16px;
+	font-size: 13px;
+	color: #4e5969;
+	background: #f5f7fa;
+	border-radius: 4px;
+	transition: background 0.15s ease;
+}
+.filter-reset:hover { background: #eceff3; }
+
+/* chips 组：胶囊筛选（选中实底蓝） */
 .chip-group {
-	display: inline-flex;
+	display: flex;
 	align-items: center;
 	flex-wrap: wrap;
-	gap: 6px;
-}
-.chip-group-label {
-	font-size: 13px;
-	color: #606266;
-	margin-right: 4px;
-	white-space: nowrap;
-	font-weight: 500;
+	gap: 8px;
 }
 .chip {
-	display: inline-flex;
-	align-items: center;
-	height: 30px;
-	padding: 0 14px;
-	border: 1px solid #dcdfe6;
-	border-radius: 15px;
-	background: #fff;
-	color: #303133;
-	font-size: 14px;
-	line-height: 1;
+	padding: 4px 12px;
+	border-radius: 14px;
+	font-size: 12px;
+	color: #4e5969;
+	background: #f5f7fa;
 	cursor: pointer;
 	user-select: none;
 	white-space: nowrap;
 	transition: all 0.15s ease;
-	font-weight: 500;
 }
-.chip:hover { border-color: #c0c4cc; color: #303133; }
+.chip:hover { background: #eceff3; }
 .chip.active {
-	background: #2979ff;
 	color: #fff;
-	border-color: #2979ff;
-}
-.chip.active:hover { background: #1c66e0; border-color: #1c66e0; }
-
-.order-no {
-	font-family: 'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace;
-	font-size: 14px;
-	color: #303133;
-}
-/* 类型列 tag：自定义（替代 uni-tag，色更深更清晰；「直接出库」不再像 placeholder） */
-.type-tag {
-	display: inline-block;
-	padding: 4rpx 12rpx;
-	font-size: 12px;
+	background: #2979ff;
 	font-weight: 600;
-	border-radius: 4rpx;
-	line-height: 1.4;
-	white-space: nowrap;
 }
-.type-tag-sales { background: #ecf5ff; color: #2979ff; }   /* 大货 = 蓝 */
-.type-tag-sample { background: #fdf6ec; color: #ff9900; }  /* 打样 = 橙 */
-.type-tag-direct { background: #f0f1f2; color: #303133; } /* 直接出库 = 深灰，不再弱化 */
-.customer {
-	max-width: 220px;
+
+/* ── 8 列自绘表格（replenish 风格：表头灰底圆角 + 斑马纹） ── */
+.table-card {
+	overflow-x: auto;
+}
+.od-table {
+	min-width: 1060px;
+}
+.od-row {
+	display: flex;
+	align-items: center;
+	/* 列间距 20px + 行内边距 13px 20px：列与列、行与行都更松弛，呼吸感更强 */
+	gap: 20px;
+	padding: 13px 20px;
+	font-size: 13px;
+	color: #1d2129;
+	border-bottom: 1px solid #f2f3f5;
+}
+.od-row:nth-child(odd) {
+	background: #fafbfc;
+}
+.od-head {
+	background: #f5f7fa;
+	border-radius: 6px;
+	border-bottom: none;
+	font-size: 12px;
+	color: #86909c;
+}
+.od-no {
+	width: 150px;
+	flex-shrink: 0;
+	font-family: 'SFMono-Regular', Consolas, monospace;
+	font-variant-numeric: tabular-nums;
+}
+.od-cust {
+	flex: 1;
+	min-width: 0;
 	overflow: hidden;
 	text-overflow: ellipsis;
 	white-space: nowrap;
-	cursor: pointer;
-	transition: color 0.15s ease;
 }
-.customer:hover {
+.od-link {
 	color: #2979ff;
+	cursor: pointer;
 }
-.time-text {
-	font-size: 12px;
-	color: #909399;
-	margin-top: 2px;
+.od-badge-col {
+	width: 88px;
+	flex-shrink: 0;
+	display: flex;
+	justify-content: center;
 }
-/* 日期列：日期 + 时间同行（baseline 对齐，时间用小灰字；无时间则只显示日期） */
-.date-time {
-	display: inline-flex;
+.od-num {
+	width: 116px;
+	flex-shrink: 0;
+	text-align: right;
+	color: #606266;
+	font-variant-numeric: tabular-nums;
+}
+.od-op {
+	width: 92px;
+	flex-shrink: 0;
+	color: #4e5969;
+}
+.od-date {
+	width: 138px;
+	flex-shrink: 0;
+	display: flex;
 	align-items: baseline;
 	gap: 6px;
+	font-variant-numeric: tabular-nums;
+}
+.od-time {
+	font-size: 11px;
+	color: #86909c;
+}
+.od-act {
+	width: 80px;
+	flex-shrink: 0;
+	display: flex;
+	justify-content: center;
+}
+.op-btn {
+	padding: 3px 12px;
+	border: 1px solid #2979ff;
+	border-radius: 4px;
+	font-size: 12px;
+	color: #2979ff;
+	cursor: pointer;
+	transition: all 0.15s ease;
+}
+.op-btn:hover {
+	color: #fff;
+	background: #2979ff;
+}
+
+/* 类型徽章：大货蓝 / 打样橙 / 直接出库灰 */
+.od-type {
+	display: inline-block;
+	padding: 2px 10px;
+	border-radius: 10px;
+	font-size: 11px;
+	font-weight: 600;
 	white-space: nowrap;
 }
-/* 状态列图标：去掉圆圈背景，图标直显，色=状态色，hover 轻微降透明度给反馈 */
-.status-dot {
-	display: inline-flex;
-	align-items: center;
-	justify-content: center;
-	padding: 4rpx;
-	cursor: default;
-	user-select: none;
-	flex-shrink: 0;
-	transition: opacity 0.15s ease;
+.type-tag-sales { background: #e8f3ff; color: #2979ff; }
+.type-tag-sample { background: #fdf0e0; color: #b88230; }
+.type-tag-direct { background: #f0f1f2; color: #4e5969; }
+
+/* 状态徽章（文字胶囊，替代纯图标更直观）：
+ * 待配货灰 / 待确认橙 / 待发货蓝 / 已发货绿 / 已完成实底绿（终态强标记）/ 已取消红 */
+.od-status {
+	display: inline-block;
+	padding: 2px 10px;
+	border-radius: 10px;
+	font-size: 11px;
+	white-space: nowrap;
 }
-.status-dot:hover { opacity: 0.65; }
+.st-wait { background: #f2f3f5; color: #86909c; }
+.st-confirm { background: #fdf0e0; color: #b88230; }
+.st-ship { background: #e8f3ff; color: #2979ff; }
+.st-shipped { background: #e8f7e8; color: #529b2e; }
+.st-done { background: #1d8c5d; color: #fff; font-weight: 600; }
+.st-cancel { background: #fef0f0; color: #f56c6c; }
+.st-other { background: #f2f3f5; color: #86909c; }
+
+/* 分页与空态 */
+.uni-pagination-box {
+	margin-top: 16px;
+	display: flex;
+	justify-content: center;
+}
+.table-empty {
+	padding: 48px 0;
+	text-align: center;
+	font-size: 13px;
+	color: #86909c;
+}
+
+/* 详情抽屉头部：单号 + 类型/状态徽章（左组） */
+.detail-header-left {
+	display: flex;
+	align-items: center;
+	gap: 10px;
+	min-width: 0;
+}
+.detail-header-left .detail-no {
+	white-space: nowrap;
+}
 
 /* ════════════════════════════════════════════════
  * 详情抽屉（码单风格：紧凑、信息密度高、无装饰）
@@ -597,31 +750,31 @@ export default {
  *   - 整体 padding 收窄、阴影减弱
  * ════════════════════════════════════════════════ */
 .detail-popup {
-	width: 880rpx;
-	max-width: 90vw;
+	width: 600px;
+	max-width: 92vw;
 	height: 100vh;
 	background: #fff;
 	border-radius: 8rpx 0 0 8rpx;
-	box-shadow: -2px 0 16px rgba(0, 0, 0, 0.08);
+	box-shadow: -6px 0 24px rgba(0, 0, 0, 0.10);
 	display: flex;
 	flex-direction: column;
 	overflow: hidden;
 }
 
-/* 顶部条：单号 + × */
+/* 顶部条：单号 + 类型/状态徽章 + ×（白底细线，与入库单抽屉一致） */
 .detail-header {
 	flex-shrink: 0;
 	display: flex;
 	align-items: center;
 	justify-content: space-between;
-	padding: 20rpx 32rpx;
-	border-bottom: 1rpx solid #ebeef5;
+	padding: 16px 20px;
+	border-bottom: 1px solid #f2f3f5;
 }
 .detail-no {
 	font-family: 'SFMono-Regular', Consolas, monospace;
-	font-size: 16px;
+	font-size: 17px;
 	font-weight: 700;
-	color: #303133;
+	color: #1d2129;
 	letter-spacing: 0.5rpx;
 }
 .detail-close {
@@ -630,12 +783,12 @@ export default {
 	line-height: 26px;
 	text-align: center;
 	font-size: 22px;
-	color: #909399;
+	color: #86909c;
 	cursor: pointer;
 	border-radius: 3px;
 	transition: all 0.15s ease;
 }
-.detail-close:hover { background: #f0f1f2; color: #303133; }
+.detail-close:hover { background: #e5e6eb; color: #1d2129; }
 
 /* 滚动区 */
 .detail-scroll { flex: 1; }
@@ -647,42 +800,41 @@ export default {
 	color: #909399;
 	font-size: 14px;
 }
-.detail-body { padding: 24rpx 32rpx 0; }
+.detail-body { padding: 16px 20px 0; }
 
-/* ── label-value 段 ── */
+/* ── label-value 段（对齐入库抽屉 meta 行：56px 灰标签 + 13px 值，单列简洁） ── */
 .kv-section {
-	margin-bottom: 24rpx;
+	margin-bottom: 16px;
 }
 .kv-section.first {
-	margin-top: 4rpx;
+	margin-top: 4px;
 }
 .kv-row {
 	display: flex;
 	align-items: baseline;
-	padding: 8rpx 0;
-	gap: 18rpx;
+	padding: 7px 0;
+	gap: 14px;
 }
 .kv-row-stack {
 	align-items: flex-start;
 }
 .kv-k {
 	flex-shrink: 0;
-	width: 90rpx;
+	width: 56px;
 	font-size: 13px;
-	color: #606266;
+	color: #86909c;
 	text-align: left;
-	font-weight: 500;
 }
 .kv-v {
 	flex: 1;
-	font-size: 15px;
-	color: #303133;
+	font-size: 13px;
+	color: #1d2129;
 	word-break: break-all;
 	line-height: 1.55;
 }
 .kv-v.mono {
 	font-family: 'SFMono-Regular', Consolas, monospace;
-	font-size: 14px;
+	font-size: 13px;
 }
 .kv-v .phone {
 	font-size: 13px;
@@ -711,26 +863,14 @@ export default {
 	color: #303133;
 }
 
-/* section 分隔线：码单风的细线 + 左侧小方块 + 文字 */
+/* 区块标题（对齐入库抽屉 items-title：13px 加粗深灰，无下划线） */
 .section-divider {
 	display: flex;
 	align-items: center;
-	font-size: 12px;
+	font-size: 13px;
 	font-weight: 600;
-	color: #606266;
-	letter-spacing: 1rpx;
-	margin: 28rpx 0 14rpx;
-	padding-bottom: 8rpx;
-	border-bottom: 1rpx solid #ebeef5;
-}
-.section-divider::before {
-	content: '';
-	display: inline-block;
-	width: 6rpx;
-	height: 14rpx;
-	background: #303133;
-	margin-right: 8rpx;
-	border-radius: 1rpx;
+	color: #4e5969;
+	margin: 18px 0 8px;
 }
 
 /* 缩略图（面单最小化） */
@@ -769,7 +909,7 @@ export default {
 	transition: background 0.15s ease;
 }
 .item-line:last-child { border-bottom: none; }
-.item-line:hover { background: #fafbfc; }
+.item-line:hover { background: #f4f9ff; }
 
 .item-line-head {
 	display: flex;
@@ -918,35 +1058,36 @@ export default {
 	border-left: 1rpx solid #ebeef5;
 }
 
-/* ── 合计横条（码单底栏） ── */
+/* ── 合计横条（对齐入库抽屉 items-total：灰底圆角卡，左合计右数字） ── */
 .kv-total {
 	display: flex;
 	align-items: baseline;
-	justify-content: flex-end;
-	gap: 20rpx;
-	padding: 24rpx 0;
-	margin-top: 18rpx;
+	justify-content: space-between;
+	gap: 16px;
+	padding: 12px 16px;
+	margin-top: 10px;
 	margin-bottom: 40rpx;
-	border-top: 2rpx solid #303133;
+	background: #f5f7fa;
+	border-radius: 6px;
 }
 .total-label {
 	font-size: 13px;
-	color: #606266;
-	letter-spacing: 1rpx;
+	font-weight: 600;
+	color: #4e5969;
 	margin-right: auto;
 }
-/* 合计条数/米数：等宽 + 15px + 600 */
+/* 合计条数/米数：等宽 + 13px + 600 */
 .total-figures {
-	font-size: 15px;
+	font-size: 13px;
 	font-weight: 600;
-	color: #303133;
+	color: #1d2129;
 	font-family: 'SF Mono', 'SFMono-Regular', Consolas, monospace;
 	font-variant-numeric: tabular-nums;
 	font-feature-settings: "tnum" 1, "lnum" 1;
 }
-/* 合计金额：22px + 字间距收紧，让数字成为整页最重锚点 */
+/* 合计金额：18px 红字，仍是整页最重锚点 */
 .total-amount {
-	font-size: 22px;
+	font-size: 18px;
 	font-weight: 700;
 	color: #ff5b3c;
 	font-family: 'SF Mono', 'SF Mono Pro', 'SFMono-Regular', Consolas, monospace;

@@ -71,14 +71,18 @@ const customerMethods = {
 			const reg = new RegExp(q)
 			where = uniCloud.database().command.or([{ name: reg }, { company: reg }, { phone: reg }, { region: reg }])
 		}
-		const res = await customerCol()
-			.where(where)
-			.orderBy('create_date', 'desc')
-			.field({ name: true, company: true, phone: true, region: true, address: true, remark: true, order_count: true, last_order: true })
-			.skip((p - 1) * size)
-			.limit(size)
-			.get()
-		return ok({ list: res.data.map((r) => customerToView(r)), hasMore: res.data.length === size })
+		/* 列表与总数并行查询：total 供前端分页显示「共 X 条」（计数与列表用同一 where 条件） */
+		const [res, countRes] = await Promise.all([
+			customerCol()
+				.where(where)
+				.orderBy('create_date', 'desc')
+				.field({ name: true, company: true, phone: true, region: true, address: true, remark: true, order_count: true, last_order: true })
+				.skip((p - 1) * size)
+				.limit(size)
+				.get(),
+			customerCol().where(where).count(),
+		])
+		return ok({ list: res.data.map((r) => customerToView(r)), total: countRes.total, hasMore: res.data.length === size })
 	},
 
 	/* ── 客户选项（选择器用：轻量、免登录校验） ── */

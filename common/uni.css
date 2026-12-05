@@ -9,6 +9,14 @@ html {
 
 /* #ifdef H5 */
 
+/* ========== 左右上下结构：左侧栏通顶，右侧分为「顶部导航条 + 内容区」 ========== */
+/* 框架布局：uni-top-window 内层 div.uni-top-window 为 fixed 定位容器（left: var(--window-margin)），
+ * 需覆盖内层而非外层标签；侧栏本体是 leftWindow.vue 中 position:fixed 的 .sidebar */
+/* 侧栏在 DOM 中时顶栏右移 240px（:has 检测，折叠/窄屏自动恢复全宽） */
+uni-app:has(uni-left-window) .uni-top-window {
+	left: 240px !important;
+}
+
 .uni-app--showleftwindow uni-main {
 	position: relative;
 	background-color: #f5f5f5;

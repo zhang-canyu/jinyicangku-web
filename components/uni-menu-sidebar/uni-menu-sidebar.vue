@@ -45,4 +45,9 @@
 	.title {
 		margin-left: 5px;
 	}
+
+	/* 二级菜单容器背景，颜色由 uni.scss 的 $sub-menu-bg-color 统一控制 */
+	.item-bg {
+		background-color: $sub-menu-bg-color;
+	}
 </style>

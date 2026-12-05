@@ -472,4 +472,104 @@ module.exports = {
 			})
 			return ok({ list })
 		},
+
+		/* ── 接口：首页 KPI 汇总（dashboardSummary）——一次请求返回 5 张统计卡数据
+		 *   inboundToday / outboundToday 当天入库/出库条数
+		 *   stockRolls 在库卷数（stock_roll status='在库' 总条数）
+		 *   newCustomers 今日新增客户数（customer.create_date ≥ 东八区今天 0 点）
+		 *   replenishCount 缺货/需补货数：当前口径=建档品名中在库卷数为 0 的品名数
+		 *     （补货点/安全库存字段就绪后升级为 缺货+需补货 品名数）
+		 *   *Prev 为昨日值，供前端算环比 delta；在库/缺货为即时值无 prev
+		 * 60s 实例缓存：KPI 秒级不敏感，高频进首页免重复聚合 */
+		async dashboardSummary() {
+			const actor = await getActor(this)
+			if (actor.fail) return actor.fail
+			const data = await cachedTop('dashboard', async () => {
+				const db = uniCloud.database()
+				const cmd = db.command
+				const $ = db.command.aggregate
+				const todayStart = east8DayStart()
+				const todayStr = east8Date(Date.now())
+				const yesterdayStr = east8Date(todayStart - 24 * 3600 * 1000)
+
+				/* 今日/昨日入库条数（入库报表同口径：已入库/已完成 两态兼容，按登记日期 date 归期） */
+				const inSum = async (dateStr) => {
+					const res = await db.collection('inbound_order')
+						.aggregate()
+						.match({ status: cmd.in(['已入库', '已完成']), date: dateStr })
+						.group({ _id: null, count: $.sum($.ifNull(['$count', 0])) })
+						.end()
+					return (res.data && res.data[0] && res.data[0].count) || 0
+				}
+
+				/* 今日/昨日出库条数（salesTrend 同口径：排除返厂的终态单按 update_date 归期，
+				 * 打样单计米不计条——明细 count 仅在非打样单累计） */
+				const outCount = async (startTs, endTs) => {
+					const orders = []
+					for (let offset = 0; ; offset += PAGE) {
+						const res = await outboundCol()
+							.where({
+								kind: cmd.neq('return'),
+								status: cmd.in(['已发货', '已完成']),
+								update_date: cmd.gte(startTs).and(cmd.lt(endTs)),
+							})
+							.field({ _id: true, source: true })
+							.skip(offset)
+							.limit(PAGE)
+							.get()
+						orders.push(...res.data)
+						if (res.data.length < PAGE) break
+					}
+					if (!orders.length) return 0
+					const sampleIds = new Set(orders.filter((o) => o.source === 'sample').map((o) => o._id))
+					let count = 0
+					const ids = orders.map((o) => o._id)
+					for (let c0 = 0; c0 < ids.length; c0 += 400) {
+						const part = ids.slice(c0, c0 + 400)
+						for (let offset = 0; ; offset += PAGE) {
+							const res = await itemCol()
+								.where({ order_id: cmd.in(part) })
+								.field({ order_id: true, count: true })
+								.skip(offset)
+								.limit(PAGE)
+								.get()
+							res.data.forEach((it) => {
+								if (!sampleIds.has(it.order_id)) count += Number(it.count) || 0
+							})
+							if (res.data.length < PAGE) break
+						}
+					}
+					return count
+				}
+
+				const [inboundToday, inboundPrev, outboundToday, outboundPrev, custToday, custPrev, stockRes, fabricTotalRes, stockedRes] = await Promise.all([
+					inSum(todayStr),
+					inSum(yesterdayStr),
+					outCount(todayStart, todayStart + 24 * 3600 * 1000),
+					outCount(todayStart - 24 * 3600 * 1000, todayStart),
+					db.collection('customer').where({ create_date: cmd.gte(todayStart) }).count(),
+					db.collection('customer').where({ create_date: cmd.gte(todayStart - 24 * 3600 * 1000).and(cmd.lt(todayStart)) }).count(),
+					db.collection('stock_roll').where({ status: '在库' }).count(),
+					db.collection('fabric').count(),
+					/* 有在库卷的品名数（distinct fabric_id）：缺货品名 = 建档总数 − 有货品名 */
+					db.collection('stock_roll').aggregate()
+						.match({ status: '在库' })
+						.group({ _id: '$fabric_id' })
+						.count('total')
+						.end(),
+				])
+				const stockedCount = (stockedRes.data && stockedRes.data[0] && stockedRes.data[0].total) || 0
+				return {
+					inboundToday,
+					inboundPrev,
+					outboundToday,
+					outboundPrev,
+					stockRolls: stockRes.total || 0,
+					newCustomers: custToday.total || 0,
+					customersPrev: custPrev.total || 0,
+					replenishCount: Math.max((fabricTotalRes.total || 0) - stockedCount, 0),
+				}
+			})
+			return ok(data)
+		},
 			}

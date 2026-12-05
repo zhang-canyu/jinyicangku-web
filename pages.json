@@ -10,12 +10,6 @@
 			}
 		},
 		{
-			"path": "pages/demo/table/table",
-			"style": {
-				"navigationBarTitleText": "表格"
-			}
-		},
-		{
 			"path": "uni_modules/uni-id-pages/pages/login/login-withpwd",
 			"style": {
 				"topWindow": false,
@@ -499,6 +493,36 @@
 					"path": "list",
 					"style": {
 						"navigationBarTitleText": ""
+					}
+				}
+			]
+		},
+		{
+			"root": "pages/replenish",
+			"pages": [{
+					"path": "list",
+					"style": {
+						"navigationBarTitleText": ""
+					}
+				}
+			]
+		},
+		{
+			"root": "pages/inbound",
+			"pages": [{
+					"path": "list",
+					"style": {
+						"navigationBarTitleText": ""
+					}
+				}
+			]
+		},
+		{
+			"root": "pages/customer",
+			"pages": [{
+					"path": "list",
+					"style": {
+						"navigationBarTitleText": "客户管理"
 					}
 				}
 			]

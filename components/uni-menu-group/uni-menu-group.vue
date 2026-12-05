@@ -44,6 +44,6 @@
 .uni-menu-group__title {
 	line-height: 36px;
 	font-size: 12px;
-	color: #999;
+	color: $menu-group-title-color;
 }
 </style>

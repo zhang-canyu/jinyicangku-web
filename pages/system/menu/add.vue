@@ -8,11 +8,11 @@
 				<uni-easyinput v-model="formData.name" :clearable="false" placeholder="请输入菜单名称" />
 			</uni-forms-item>
 			<uni-forms-item name="icon" label="图标class" style="margin-bottom: 10px;">
-				<uni-easyinput v-model="formData.icon" :clearable="false" placeholder="请输入菜单图标css样式类名">
-					<template v-slot:right>
-						<span style="color: #007aff; cursor: pointer;padding-right: 10px;" @click="showIconPopup">内置图标</span>
-					</template>
-				</uni-easyinput>
+				<view class="icon-field">
+					<uni-easyinput style="flex: 1;" v-model="formData.icon" :clearable="false"
+						placeholder="请输入菜单图标css样式类名" />
+					<view class="icon-pick-btn" @click="showIconPopup">内置图标</view>
+				</view>
 				<uni-link font-size="12" href="https://uniapp.dcloud.net.cn/uniCloud/admin?id=icon-%e5%9b%be%e6%a0%87" text="如何使用自定义图标？"
 				 class="uni-form-item-tips"></uni-link>
 			</uni-forms-item>
@@ -41,7 +41,7 @@
 		</uni-forms>
 		<uni-popup class="icon-modal-box" ref="iconPopup" type="center">
 			<view class="icon-modal icon-modal-pc">
-				<Icons :tag="false" :fix-window="false"/>
+				<Icons :tag="false" :fix-window="false" select-mode @select="onIconSelect" />
 			</view>
 		</uni-popup>
 	</view>
@@ -135,11 +135,36 @@
 			},
 			showIconPopup() {
 				this.$refs.iconPopup.open()
-			}
-		}
-	}
+			},
+			/**
+			 * 图标弹窗选中回调：回填图标 class 到表单并关闭弹窗
+			 * @param {String} cls 图标类名（如 uni-icons-person）
+			 */
+			onIconSelect(cls) {
+				this.formData.icon = cls
+				this.$refs.iconPopup.close()
+				uni.showToast({
+					icon: 'none',
+					title: '已选择 ' + cls
+				})
+				}
+				}
+				}
 </script>
 <style scoped>
+	/* 图标字段行：输入框 + 独立「内置图标」按钮（不用插槽，避免被 easyinput 内部布局吞掉） */
+	.icon-field {
+		display: flex;
+		align-items: center;
+		gap: 10px;
+	}
+	.icon-pick-btn {
+		flex-shrink: 0;
+		color: #007aff;
+		font-size: 13px;
+		cursor: pointer;
+		white-space: nowrap;
+	}
 	.icon-modal-box {
 		padding-top: var(--top-window-height);
 	}

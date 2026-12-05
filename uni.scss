@@ -91,12 +91,19 @@ $uni-color-subtitle: #555555; // 二级标题颜色
 $uni-font-size-subtitle: 18px;
 $uni-color-paragraph: #3f536e; // 文章段落颜色
 $uni-font-size-paragraph: 14px;
-$menu-bg-color: #fff; // 一级菜单背景色
-$sub-menu-bg-color: darken($menu-bg-color, 8%); // 二级以下菜单背景色
-$menu-bg-color-hover: darken($menu-bg-color, 15%);
-// 菜单 hover 背景颜色
-$menu-text-color: #333; // 菜单前景色
-$menu-text-color-actived: #409eff; // 菜单激活前景色
+/* ========== 侧边栏深蓝主题：左侧分栏所有颜色统一在此定义，组件内不得硬编码 ========== */
+$menu-bg-color: #12295a; // 一级菜单背景色（深蓝）
+$sub-menu-bg-color: #0d2044; // 二级以下菜单背景色（更深的藏青）
+$menu-bg-color-hover: rgba(255, 255, 255, 0.08); // 菜单 hover 背景（半透明白）
+$menu-text-color: #c9d6ec; // 菜单前景色（深底浅字）
+$menu-text-color-actived: #ffffff; // 菜单激活前景色
+$menu-bg-color-actived: $uni-color-primary; // 菜单激活背景色（主色蓝底）
+$menu-text-color-disabled: #7f8fb3; // 菜单禁用前景色
+$menu-group-title-color: #8fa3c8; // 菜单分组标题颜色
+$menu-brand-logo-bg: rgba(255, 255, 255, 0.14); // 侧栏品牌区 Logo 衬底
+$menu-brand-name-color: #ffffff; // 侧栏品牌区应用名颜色
+$menu-brand-slogan-color: #8fa3c8; // 侧栏品牌区副标题颜色
 $left-window-bg-color: $menu-bg-color; // 左侧窗口背景色
+$left-window-border-color: darken($menu-bg-color, 8%); // 左侧窗口右边框
 $top-window-bg-color: #fff; // 顶部窗口背景色
 $top-window-text-color: #999; // 顶部窗口前景色

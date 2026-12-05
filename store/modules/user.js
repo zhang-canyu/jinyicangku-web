@@ -18,6 +18,12 @@ export default {
 
 					return Promise.resolve(userInfo)
 				})
+				.catch((e) => {
+					/* 查询失败（token 过期/网络异常）不再静默抛未捕获异常：
+					 * 打日志即可——登录态兜底由 App.vue 启动拦截和 uni-data-menu 的缓存+重试机制处理 */
+					console.error('[getUserInfo] 查询用户信息失败：', e)
+					return Promise.reject(e)
+				})
 		}
 	}
 }

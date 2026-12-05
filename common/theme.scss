@@ -104,10 +104,11 @@ $error-key: 'error';
 }
 @mixin uni-menu {
 	$primary-color: getTheme(#{$primary-key + '-color'});
-	// 左侧菜单
+	// 左侧菜单（激活文字色统一由 uni.scss 的 $menu-text-color-actived 控制；
+	// 不能用 $primary-color：与 $menu-bg-color-actived 激活背景同为主色，会变成蓝底蓝字）
 	.uni-nav-menu {
 		.uni-menu-item.is-active {
-			color: $primary-color;
+			color: $menu-text-color-actived;
 		}
 	}
 	// 修改密码
